@@ -13,14 +13,21 @@ import com.example.werewolf.knowledge.KnowledgeBase.Run;
 public record ExperimentRecord(int schemaVersion, String engineVersion, String id, String name,
                                String source, String status, String createdAt, String updatedAt,
                                GameConfig config, List<String> agentTypes, long startSeed,
-                               int requestedGames, List<GameSnapshot> games, String errorCode, String group, String notes) {
-    public static final String ENGINE_VERSION = "0.4.0-stability-v2";
+                               int requestedGames, List<GameSnapshot> games, String errorCode, String group, String notes, int deletedGames) {
+    public static final String ENGINE_VERSION = "0.6.1-auto-recovery";
     public ExperimentRecord {
         agentTypes = List.copyOf(agentTypes);
         games = List.copyOf(games);
         // 老版本没有分组和备注，读取时按未分组兼容。
         group = group == null ? "" : group;
         notes = notes == null ? "" : notes;
+    }
+    public ExperimentRecord(int schemaVersion, String engineVersion, String id, String name,
+                            String source, String status, String createdAt, String updatedAt, GameConfig config,
+                            List<String> agentTypes, long startSeed, int requestedGames, List<GameSnapshot> games,
+                            String errorCode, String group, String notes) {
+        this(schemaVersion, engineVersion, id, name, source, status, createdAt, updatedAt, config,
+                agentTypes, startSeed, requestedGames, games, errorCode, group, notes, 0);
     }
     public ExperimentRecord(int schemaVersion, String engineVersion, String id, String name,
                             String source, String status, String createdAt, String updatedAt, GameConfig config,
@@ -32,12 +39,22 @@ public record ExperimentRecord(int schemaVersion, String engineVersion, String i
     /** 模型配置只保留可比较参数；API Key 与服务地址不进入记录。 */
     public record ModelSpec(String model, double temperature, int maxTokens, DecisionMode decisionMode,
                             Integer requestTimeoutSeconds, com.example.werewolf.ai.TokenLimitParameter tokenLimitParameter,
-                            Boolean enableThinking, com.example.werewolf.ai.ToolChoiceMode toolChoiceMode) {
+                            Boolean enableThinking, com.example.werewolf.ai.ToolChoiceMode toolChoiceMode,
+                            com.example.werewolf.ai.ThinkingStyle thinkingStyle, com.example.werewolf.ai.ReasoningEffort reasoningEffort,
+                            com.example.werewolf.ai.TokenBudgetScope tokenBudgetScope) {
+        public ModelSpec(String model, double temperature, int maxTokens, DecisionMode decisionMode, Integer requestTimeoutSeconds,
+                         com.example.werewolf.ai.TokenLimitParameter tokenLimitParameter, Boolean enableThinking,
+                         com.example.werewolf.ai.ToolChoiceMode toolChoiceMode) {
+            this(model, temperature, maxTokens, decisionMode, requestTimeoutSeconds, tokenLimitParameter, enableThinking, toolChoiceMode,
+                    com.example.werewolf.ai.ThinkingStyle.ENABLE_THINKING, null, com.example.werewolf.ai.TokenBudgetScope.UNKNOWN);
+        }
         public ModelSpec {
             decisionMode = decisionMode == null ? DecisionMode.JSON : decisionMode;
             requestTimeoutSeconds = requestTimeoutSeconds == null ? 45 : requestTimeoutSeconds;
             tokenLimitParameter = tokenLimitParameter == null ? com.example.werewolf.ai.TokenLimitParameter.MAX_TOKENS : tokenLimitParameter;
             toolChoiceMode = toolChoiceMode == null ? com.example.werewolf.ai.ToolChoiceMode.REQUIRED : toolChoiceMode;
+            thinkingStyle = thinkingStyle == null ? com.example.werewolf.ai.ThinkingStyle.ENABLE_THINKING : thinkingStyle;
+            tokenBudgetScope = tokenBudgetScope == null ? com.example.werewolf.ai.TokenBudgetScope.UNKNOWN : tokenBudgetScope;
         }
         public ModelSpec(String model, double temperature, int maxTokens, DecisionMode decisionMode,
                          Integer requestTimeoutSeconds, com.example.werewolf.ai.TokenLimitParameter tokenLimitParameter) {
@@ -50,15 +67,28 @@ public record ExperimentRecord(int schemaVersion, String engineVersion, String i
         public ModelSpec(String model, double temperature, int maxTokens) { this(model, temperature, maxTokens, DecisionMode.JSON); }
         public static ModelSpec of(LlmConfig config) {
             return config == null ? null : new ModelSpec(config.model(), config.temperature(), config.maxTokens(), config.decisionMode(),
-                    config.requestTimeoutSeconds(), config.tokenLimitParameter(), config.enableThinking(), config.toolChoiceMode());
+                    config.requestTimeoutSeconds(), config.tokenLimitParameter(), config.enableThinking(), config.toolChoiceMode(),
+                    config.thinkingStyle(), config.reasoningEffort(), config.tokenBudgetScope());
         }
     }
-    public record Seat(String playerId, Role role, String agentType, PlayerStatus status) { }
+    /** 座位仅保存去除连接地址和密钥的模型参数；旧存档从整局 model 回退。 */
+    public record Seat(String playerId, Role role, String agentType, PlayerStatus status, ModelSpec model) {
+        public Seat(String playerId, Role role, String agentType, PlayerStatus status) {
+            this(playerId, role, agentType, status, null);
+        }
+    }
 
     public record GameSnapshot(String gameId, long seed, String startedAt, String endedAt,
                                 String status, GameResult result, int days, Long elapsedMillis,
                                 ModelSpec model, List<Seat> seats, List<ActionRecord> actions,
-                                List<GameEvent> events, List<ObserverNote> observerNotes, Run knowledge) {
+                                List<GameEvent> events, List<ObserverNote> observerNotes, Run knowledge,
+                                com.example.werewolf.memory.GameMemory.Run memory) {
+        /** 旧存档及旧调用未保存 Memory，按未知记录保留，不根据观战数据补造记忆。 */
+        public GameSnapshot(String gameId, long seed, String startedAt, String endedAt, String status, GameResult result,
+                            int days, Long elapsedMillis, ModelSpec model, List<Seat> seats, List<ActionRecord> actions,
+                            List<GameEvent> events, List<ObserverNote> observerNotes, Run knowledge) {
+            this(gameId, seed, startedAt, endedAt, status, result, days, elapsedMillis, model, seats, actions, events, observerNotes, knowledge, null);
+        }
         public GameSnapshot {
             seats = List.copyOf(seats);
             actions = List.copyOf(actions);
@@ -69,24 +99,35 @@ public record ExperimentRecord(int schemaVersion, String engineVersion, String i
         public static GameSnapshot capture(GameState state, long seed, List<String> types,
                                             String startedAt, ModelSpec model, boolean failed) {
             boolean complete = state.getResult() != GameResult.ONGOING;
-            String endedAt = complete || failed ? Instant.now().toString() : null;
+            String endedAt = complete ? state.getEndedAt() : failed ? Instant.now().toString() : null;
             var seats = java.util.stream.IntStream.range(0, state.getPlayers().size()).mapToObj(i -> {
                 var player = state.getPlayers().get(i);
                 return new Seat(player.getId(), player.getRole(), types.get(i), player.getStatus());
             }).toList();
             return new GameSnapshot(state.getGameId(), seed, startedAt, endedAt,
-                    failed ? "FAILED" : complete ? "COMPLETED" : "IN_PROGRESS", state.getResult(),
+                    state.getResult() == GameResult.CANCELLED ? "CANCELLED" : failed ? "FAILED" : complete ? "COMPLETED" : "IN_PROGRESS", state.getResult(),
                     state.getDayNumber(), endedAt == null ? null :
                     java.time.Duration.between(Instant.parse(startedAt), Instant.parse(endedAt)).toMillis(),
-                    model, seats, state.getActionRecords(), state.getEvents(), state.getObserverNotes(), null);
+                    model, seats, state.getActionRecords(), state.getEvents(), state.getObserverNotes(), null, state.getMemory());
         }
         public GameSnapshot withObserverNotes(List<ObserverNote> notes) {
             return new GameSnapshot(gameId, seed, startedAt, endedAt, status, result, days, elapsedMillis,
-                    model, seats, actions, events, notes, knowledge);
+                    model, seats, actions, events, notes, knowledge, memory);
         }
         public GameSnapshot withKnowledge(Run value) {
             return new GameSnapshot(gameId, seed, startedAt, endedAt, status, result, days, elapsedMillis,
-                    model, seats, actions, events, observerNotes, value);
+                    model, seats, actions, events, observerNotes, value, memory);
+        }
+        public GameSnapshot withSeatModels(java.util.Map<String, ModelSpec> models) {
+            var updated = seats.stream().map(s -> new Seat(s.playerId(), s.role(), s.agentType(), s.status(), models.get(s.playerId()))).toList();
+            var distinct = models.values().stream().distinct().toList();
+            // 只有全部 LLM 使用相同参数时才保留整局摘要，混合局以座位参数为准。
+            ModelSpec common = distinct.size() == 1 ? distinct.getFirst() : null;
+            return new GameSnapshot(gameId, seed, startedAt, endedAt, status, result, days, elapsedMillis,
+                    common, updated, actions, events, observerNotes, knowledge, memory);
+        }
+        public ModelSpec modelFor(Seat seat) {
+            return !seat.agentType().equals("LLM") ? null : seat.model() == null ? model : seat.model();
         }
     }
 
@@ -122,11 +163,12 @@ public record ExperimentRecord(int schemaVersion, String engineVersion, String i
     public record ListItem(String id, String name, String source, String status, String createdAt,
                             long startSeed, int requestedGames, int recordedGames, Summary summary,
                             String group, String notes, GameConfig config, List<String> agentTypes,
-                            List<String> models, List<String> knowledgeModes, List<String> knowledgeRevisions) { }
+                            List<String> models, List<String> knowledgeModes, List<String> knowledgeRevisions, List<String> memoryModes) { }
     public ListItem listItem() {
         return new ListItem(id, name, source, status, createdAt, startSeed, requestedGames, games.size(), Summary.of(games),
-                group, notes, config, agentTypes, games.stream().map(ExperimentAnalysis::model).distinct().sorted().toList(),
+                group, notes, config, agentTypes, games.stream().flatMap(g -> ExperimentAnalysis.modelNames(g).stream()).distinct().sorted().toList(),
                 games.stream().map(ExperimentAnalysis::knowledgeMode).distinct().sorted().toList(),
-                games.stream().map(ExperimentAnalysis::knowledgeRevision).filter(java.util.Objects::nonNull).distinct().sorted().toList());
+                games.stream().map(ExperimentAnalysis::knowledgeRevision).filter(java.util.Objects::nonNull).distinct().sorted().toList(),
+                games.stream().map(ExperimentAnalysis::memoryMode).distinct().sorted().toList());
     }
 }

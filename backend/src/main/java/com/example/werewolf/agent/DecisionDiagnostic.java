@@ -4,7 +4,13 @@ package com.example.werewolf.agent;
 public record DecisionDiagnostic(int attempt, Code code, Integer httpStatus, FinishReason finishReason,
                                  Integer toolCallCount, boolean outputExceededLimit, long requestMillis,
                                  OutputIssue issue, java.util.List<LocalRepair> repairs,
-                                 Long completionTokens, Long reasoningTokens) {
+                                 Long completionTokens, Long reasoningTokens, com.example.werewolf.ai.TokenBudgetReport budget) {
+    public DecisionDiagnostic(int attempt, Code code, Integer httpStatus, FinishReason finishReason,
+                              Integer toolCallCount, boolean outputExceededLimit, long requestMillis,
+                              OutputIssue issue, java.util.List<LocalRepair> repairs, Long completionTokens, Long reasoningTokens) {
+        this(attempt, code, httpStatus, finishReason, toolCallCount, outputExceededLimit, requestMillis, issue, repairs,
+                completionTokens, reasoningTokens, null);
+    }
     public DecisionDiagnostic { repairs = repairs == null ? java.util.List.of() : java.util.List.copyOf(repairs); }
     /** 旧记录和旧测试没有细分错误与用量字段。 */
     public DecisionDiagnostic(int attempt, Code code, Integer httpStatus, FinishReason finishReason,

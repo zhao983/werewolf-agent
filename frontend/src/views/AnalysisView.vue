@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onBeforeUnmount, ref } from "vue";
 import AnalysisFilters from "../components/AnalysisFilters.vue";
+import { memoryModeLabel } from "../memory";
 import { experimentError } from "../experiments";
 import {
   analysisApi,
@@ -311,6 +312,13 @@ onBeforeUnmount(() => {
           </p>
           <p>
             模型与参数：{{ cohort.profiles.models.join("；") || "暂无完成局" }}
+          </p>
+          <p>
+            局内 Memory：{{
+              (cohort.profiles.memoryModes ?? [])
+                .map((m) => memoryModeLabel[m] ?? m)
+                .join("；") || "暂无完成局"
+            }}
           </p>
           <p>
             知识模式：{{

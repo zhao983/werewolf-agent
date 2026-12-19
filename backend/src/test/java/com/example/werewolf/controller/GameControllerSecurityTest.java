@@ -15,6 +15,8 @@ import org.springframework.mock.web.MockHttpSession;
 import org.springframework.test.web.servlet.MockMvc;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 import static org.junit.jupiter.api.Assertions.*;
@@ -31,6 +33,31 @@ class GameControllerSecurityTest {
     }
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper mapper;
+
+    @Test
+    void onlyOwnerCanStopAndDeleteThePersistedGame() throws Exception {
+        MockHttpSession owner = new MockHttpSession();
+        var response = mvc.perform(post("/api/games").session(owner).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"manual\":true,\"seed\":27}"))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        String id = mapper.readTree(response.getContentAsString()).path("summary").path("gameId").asText();
+        var cookie = response.getCookie(com.example.werewolf.experiment.ExperimentAccess.COOKIE_NAME);
+        String archive = "/api/experiments/" + id + "/games/" + id;
+        mvc.perform(post("/api/games/" + id + "/stop")).andExpect(status().isForbidden());
+        mvc.perform(delete(archive)).andExpect(status().isForbidden());
+        mvc.perform(delete(archive).cookie(cookie)).andExpect(status().isConflict());
+        mvc.perform(post("/api/games/" + id + "/stop").session(owner).cookie(cookie))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.summary.result").value("CANCELLED"))
+                .andExpect(jsonPath("$.nextCommand").value("NONE"));
+        mvc.perform(get(archive).cookie(cookie)).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("CANCELLED"));
+        mvc.perform(post("/api/games/" + id + "/advance").session(owner).cookie(cookie)
+                .contentType(MediaType.APPLICATION_JSON).content("{\"command\":\"NEXT_ACTION\"}"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(delete(archive).cookie(cookie)).andExpect(status().isNoContent());
+        mvc.perform(get("/api/games").session(owner)).andExpect(jsonPath("$").isEmpty());
+        mvc.perform(get(archive).cookie(cookie)).andExpect(status().isForbidden());
+        mvc.perform(get("/api/games/" + id).session(owner)).andExpect(status().isNotFound());
+    }
 
     @Test
     void onlyCreatorSessionCanReadAndAdvanceGame() throws Exception {

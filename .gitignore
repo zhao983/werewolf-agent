@@ -30,3 +30,17 @@ logs/
 # 实验结果包含身份和私有行动，只保留在用户本机
 data/
 backend/data/
+
+# 本地连接凭据、浏览器认证状态及测试输出，不能随源码上传
+**/connection-history*.json
+**/model-connections*.json
+**/werewolf-model-connections*.json
+**/storage-state*.json
+**/storageState*.json
+**/playwright/.auth/
+frontend/.test-artifacts/
+frontend/playwright-report/
+frontend/test-results/
+
+# 真实对局的现场复盘留在本机；通用修复说明与模拟回归仍可提交
+docs/自动推进暂停复盘-*.md

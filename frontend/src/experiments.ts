@@ -30,7 +30,10 @@ export interface ExperimentAction {
   decisionMillis: number;
   metrics: AgentMetrics;
 }
+/** 只供用户查看的安全参数，不包含 API Key 和连接地址。 */
+export type ModelSpec = Omit<import("./types").LlmConfig, "baseUrl" | "apiKey">;
 export interface ExperimentGame {
+  memory?: import("./memory").MemoryRun | null;
   gameId: string;
   seed: number;
   startedAt: string;
@@ -48,15 +51,36 @@ export interface ExperimentGame {
     enableThinking?: boolean | null;
     toolChoiceMode?: "REQUIRED" | "AUTO";
     tokenLimitParameter?: "MAX_TOKENS" | "MAX_COMPLETION_TOKENS";
+    thinkingStyle?: "ENABLE_THINKING" | "THINKING_OBJECT";
+    reasoningEffort?: "LOW" | "MEDIUM" | "HIGH" | "MAX" | null;
+    tokenBudgetScope?: "UNKNOWN" | "TOTAL_OUTPUT" | "ANSWER_ONLY";
   } | null;
-  seats: { playerId: string; role: Role; agentType: string; status: string }[];
+  seats: {
+    playerId: string;
+    role: Role;
+    agentType: string;
+    status: string;
+    model?: ModelSpec | null;
+  }[];
   actions: ExperimentAction[];
   events: GameEvent[];
   observerNotes?: ObserverNote[] | null;
   knowledge?: import("./knowledge").KnowledgeRun | null;
 }
+/** 旧存档按整局模型回退；独立模型存档以座位参数为准。 */
+export function gameModels(game: ExperimentGame): Record<string, ModelSpec> {
+  return Object.fromEntries(
+    game.seats.flatMap((seat) => {
+      const model = seat.model ?? game.model;
+      return seat.agentType === "LLM" && model
+        ? [[seat.playerId, model as ModelSpec]]
+        : [];
+    }),
+  );
+}
 /** 安全诊断只含分类及数值，不包含模型原始输出或密钥。 */
 export interface DecisionDiagnostic {
+  budget?: import("./budget").TokenBudgetReport | null;
   issue?: string | null;
   repairs?: string[];
   completionTokens?: number | null;
@@ -147,6 +171,8 @@ export interface ExperimentRecord {
   startSeed: number;
   requestedGames: number;
   games: ExperimentGame[];
+  /** 保留原请求局数，只记录已删除场次数，不保留删除内容。 */
+  deletedGames?: number;
   errorCode: string | null;
   group: string;
   notes: string;
@@ -172,6 +198,7 @@ export interface ExperimentItem {
   agentTypes: ("RANDOM" | "RULE" | "LLM")[];
   models: string[];
   knowledgeModes: string[];
+  memoryModes?: string[];
   knowledgeRevisions: string[];
 }
 export interface BatchRequest {
@@ -196,6 +223,9 @@ export interface ArchiveItem {
   startedAt: string;
 }
 export const experimentApi = {
+  deleteGame: async (id: string, gameId: string) => {
+    await axios.delete(`/api/experiments/${id}/games/${gameId}`);
+  },
   updateMetadata: async (
     id: string,
     revision: string,

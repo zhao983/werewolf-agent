@@ -23,8 +23,10 @@ public class ExperimentController {
     private final ExperimentService service;
     private final ExperimentAccess access;
     private final ObjectMapper mapper;
-    public ExperimentController(ExperimentService service, ExperimentAccess access, ObjectMapper mapper) {
-        this.service = service; this.access = access; this.mapper = mapper;
+    private final com.example.werewolf.service.GameService games;
+    public ExperimentController(ExperimentService service, ExperimentAccess access, ObjectMapper mapper,
+                                com.example.werewolf.service.GameService games) {
+        this.service = service; this.access = access; this.mapper = mapper; this.games = games;
     }
     @ModelAttribute
     public void noCache(HttpServletResponse response) { response.setHeader("Cache-Control", "no-store"); }
@@ -60,6 +62,12 @@ public class ExperimentController {
     @GetMapping("/{id}/games/{gameId}")
     public GameSnapshot replay(@PathVariable String id, @PathVariable String gameId, HttpServletRequest request) {
         return service.replay(access.owner(request), id, gameId);
+    }
+    @DeleteMapping("/{id}/games/{gameId}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void deleteGame(@PathVariable String id, @PathVariable String gameId, HttpServletRequest request) {
+        String forgotten = service.deleteGame(access.owner(request), id, gameId);
+        if (forgotten != null) games.forget(forgotten);
     }
     @PostMapping(value = "/import", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public View importRecord(@RequestParam("file") MultipartFile file, HttpServletRequest request,
@@ -108,7 +116,7 @@ public class ExperimentController {
     public Map<String, String> invalid(IllegalArgumentException e) { return Map.of("error", e.getMessage()); }
     @ExceptionHandler(UncheckedIOException.class)
     @ResponseStatus(HttpStatus.SERVICE_UNAVAILABLE)
-    public Map<String, String> storageError() { return Map.of("error", "无法保存实验记录，请检查数据目录权限和磁盘空间"); }
+    public Map<String, String> storageError() { return Map.of("error", "实验记录读写失败，请检查数据目录权限和磁盘空间"); }
     @ExceptionHandler(MaxUploadSizeExceededException.class)
     @ResponseStatus(HttpStatus.PAYLOAD_TOO_LARGE)
     public Map<String, String> tooLarge() { return Map.of("error", "JSON 文件不能超过 25 MB"); }

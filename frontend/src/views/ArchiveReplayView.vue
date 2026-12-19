@@ -3,10 +3,11 @@ import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import axios from "axios";
 import ObserverPanel from "../components/ObserverPanel.vue";
-import { restoreLegacyNotes } from "../observer";
+import { restoreLegacyNotes, observerCacheKey } from "../observer";
 import {
   experimentApi,
   experimentError,
+  gameModels,
   type ExperimentGame,
 } from "../experiments";
 import {
@@ -46,7 +47,9 @@ const visibleEvents = computed(() =>
     .slice(Math.max(0, cursor.value - 30), cursor.value + 1)
     .reverse(),
 );
-const ended = computed(() => current.value?.type === "GAME_OVER");
+const ended = computed(() =>
+  ["GAME_OVER", "GAME_STOPPED"].includes(current.value?.type ?? ""),
+);
 const showPrivate = computed(() => reveal.value || ended.value);
 // 从当前时间线之前的死亡事件重建局势，不能直接使用存档的最终存活状态。
 const dead = computed(
@@ -63,7 +66,9 @@ const winner = computed(() =>
     ? "狼人阵营获胜"
     : game.value?.result === "VILLAGER_WIN"
       ? "好人阵营获胜"
-      : "对局未结束",
+      : game.value?.result === "CANCELLED"
+        ? "对局已终止 · 无胜负"
+        : "对局未结束",
 );
 function display(e: GameEvent) {
   if (!showPrivate.value) {
@@ -120,7 +125,7 @@ async function loadObserver(
     return;
   }
   if (id !== gameId) return;
-  const cacheKey = `werewolf-observer-backfill:${id}`;
+  const cacheKey = observerCacheKey(id);
   let recovered: ObserverNote[] | null = null;
   try {
     const result = (
@@ -252,6 +257,9 @@ onBeforeUnmount(() => {
     </p>
     <div v-if="loading" class="empty-state">正在读取本地存档…</div>
     <template v-if="game">
+      <p v-if="game.result === 'CANCELLED'" class="experiment-message">
+        此对局由用户提前终止，已有过程可回放，不计入胜率统计。
+      </p>
       <p class="muted">
         种子 {{ game.seed }} · {{ game.seats.length }} 人 ·
         {{ game.events.length }} 条事件
@@ -339,6 +347,8 @@ onBeforeUnmount(() => {
             :notice="observerNotice"
             :knowledge="game.knowledge"
             :actions="game.actions"
+            :models="gameModels(game)"
+            :memory="game.memory"
             :event-count="events.length"
           />
           <section class="panel timeline-panel">

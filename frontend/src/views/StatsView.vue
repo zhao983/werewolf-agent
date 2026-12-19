@@ -4,6 +4,7 @@ import { useRoute } from "vue-router";
 import {
   experimentApi,
   experimentError,
+  gameModels,
   type BatchRequest,
   type ExperimentItem,
   type ExperimentRecord,
@@ -13,6 +14,8 @@ import { roleName, phaseName } from "../types";
 import ExperimentLabelFields from "../components/ExperimentLabelFields.vue";
 import AnalysisFilters from "../components/AnalysisFilters.vue";
 import DiagnosticDetails from "../components/DiagnosticDetails.vue";
+import PlayerModelsPanel from "../components/PlayerModelsPanel.vue";
+import MemoryPanel from "../components/MemoryPanel.vue";
 import {
   configKey,
   emptyFilter,
@@ -63,6 +66,7 @@ const filterOptions = computed<AnalysisOptions>(() => {
       items.value.filter((i) => i.config).map((i) => configKey(i.config)),
     ),
     knowledgeModes: sorted(items.value.flatMap((i) => i.knowledgeModes ?? [])),
+    memoryModes: sorted(items.value.flatMap((i) => i.memoryModes ?? [])),
     knowledgeRevisions: sorted(
       items.value.flatMap((i) => i.knowledgeRevisions ?? []),
     ),
@@ -131,6 +135,7 @@ const filteredItems = computed(() =>
       (f.config === null || (i.config && f.config === configKey(i.config))) &&
       (f.knowledgeMode === null ||
         (i.knowledgeModes ?? []).includes(f.knowledgeMode)) &&
+      (f.memoryMode === null || (i.memoryModes ?? []).includes(f.memoryMode)) &&
       (f.knowledgeRevision === null ||
         (i.knowledgeRevisions ?? []).includes(f.knowledgeRevision)) &&
       (f.agentTypes === null ||
@@ -201,7 +206,9 @@ function outcome(value: string) {
     ? "狼人胜"
     : value === "VILLAGER_WIN"
       ? "好人胜"
-      : "未结束";
+      : value === "CANCELLED"
+        ? "已终止"
+        : "未结束";
 }
 function date(value: string) {
   return new Date(value).toLocaleString("zh-CN", { hour12: false });
@@ -738,6 +745,16 @@ onBeforeUnmount(() => {
       <p v-if="record.status === 'INTERRUPTED'" class="experiment-message">
         此记录尚未完整结束，已保存的局仍可分析、回放和导出。回放不会恢复运行或调用模型。
       </p>
+      <p
+        v-if="record.status === 'CANCELLED' && record.source === 'SINGLE'"
+        class="experiment-message"
+      >
+        对局已由用户终止，无阵营获胜；已有过程可回放和导出。
+      </p>
+      <p v-if="record.deletedGames" class="experiment-message">
+        此实验原请求 {{ record.requestedGames }} 局，已删除
+        {{ record.deletedGames }} 局；统计、回放和导出仅包含剩余记录。
+      </p>
       <p v-if="record.source === 'IMPORTED'" class="experiment-message">
         这是外部 JSON
         的本地副本，内容真实性由文件提供者负责。统计已重新计算，不计入本机运行总览。
@@ -903,6 +920,12 @@ onBeforeUnmount(() => {
             {{ seat.agentType }}</span
           >
         </div>
+        <PlayerModelsPanel :models="gameModels(chosenGame)" />
+        <MemoryPanel
+          :memory="chosenGame.memory"
+          :cursor="chosenGame.events.length - 1"
+          live
+        />
         <p v-if="chosenGame.model" class="muted">
           模型 {{ chosenGame.model.model }} · temperature
           {{ chosenGame.model.temperature }} · maxTokens
@@ -977,7 +1000,9 @@ onBeforeUnmount(() => {
                       ? "合法"
                       : action.status === "INVALID"
                         ? "非法"
-                        : "决策失败"
+                        : action.status === "CANCELLED"
+                          ? "已取消 · 未执行"
+                          : "决策失败"
                   }}
                 </td>
                 <td>{{ action.decisionMillis }} ms</td>

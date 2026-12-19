@@ -1,6 +1,7 @@
 export type Role = "WEREWOLF" | "VILLAGER" | "SEER" | "WITCH";
 export type AgentType = "RANDOM" | "RULE" | "LLM";
-export type GameResult = "ONGOING" | "WEREWOLF_WIN" | "VILLAGER_WIN";
+export type GameResult =
+  "ONGOING" | "WEREWOLF_WIN" | "VILLAGER_WIN" | "CANCELLED";
 export type AdvanceCommand =
   "NEXT_ACTION" | "COMPLETE_PHASE" | "END_DAY" | "NONE";
 /** 与后端 GameConfig 同名字段，创建前后分别校验。 */
@@ -24,6 +25,9 @@ export interface LlmConfig {
   /** null 不发送服务特有参数；关闭选项仅用于支持 enable_thinking 的服务。 */
   enableThinking: boolean | null;
   toolChoiceMode: "REQUIRED" | "AUTO";
+  thinkingStyle?: "ENABLE_THINKING" | "THINKING_OBJECT";
+  reasoningEffort?: "LOW" | "MEDIUM" | "HIGH" | "MAX" | null;
+  tokenBudgetScope?: "UNKNOWN" | "TOTAL_OUTPUT" | "ANSWER_ONLY";
 }
 export interface GameSummary {
   gameId: string;
@@ -48,6 +52,9 @@ export interface GameEvent {
   text: string;
 }
 export interface Game {
+  nextActionId?: string | null;
+  actionRevision?: number;
+  recovery?: DecisionRecovery | null;
   summary: GameSummary;
   config: GameConfig;
   players: Player[];
@@ -67,10 +74,23 @@ export interface ObserverNote {
   text: string;
 }
 export interface ObserverView {
+  currentDecision?: {
+    playerId: string;
+    model: import("./experiments").ModelSpec;
+    recovery: DecisionRecovery | null;
+  } | null;
+  memory?: import("./memory").MemoryRun | null;
+  models?: Record<string, import("./experiments").ModelSpec>;
   actions?: import("./experiments").ExperimentAction[];
   players: Player[];
   notes: ObserverNote[];
   knowledge?: import("./knowledge").KnowledgeRun | null;
+}
+export interface DecisionRecovery {
+  code: string;
+  consecutiveFailures: number;
+  tokenLimitFailures: number;
+  automaticRetryAvailable: boolean;
 }
 export const roleName: Record<Role, string> = {
   WEREWOLF: "狼人",

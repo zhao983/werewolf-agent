@@ -3,7 +3,14 @@ package com.example.werewolf.ai;
 /** 单次模型连接参数；API Key 不进入 GameView 或事件日志。 */
 public record LlmConfig(String baseUrl, String apiKey, String model, double temperature, int maxTokens,
                         DecisionMode decisionMode, Integer requestTimeoutSeconds, TokenLimitParameter tokenLimitParameter,
-                        Boolean enableThinking, ToolChoiceMode toolChoiceMode) {
+                        Boolean enableThinking, ToolChoiceMode toolChoiceMode, ThinkingStyle thinkingStyle,
+                        ReasoningEffort reasoningEffort, TokenBudgetScope tokenBudgetScope) {
+    public LlmConfig(String baseUrl, String apiKey, String model, double temperature, int maxTokens,
+                     DecisionMode decisionMode, Integer requestTimeoutSeconds, TokenLimitParameter tokenLimitParameter,
+                     Boolean enableThinking, ToolChoiceMode toolChoiceMode) {
+        this(baseUrl, apiKey, model, temperature, maxTokens, decisionMode, requestTimeoutSeconds, tokenLimitParameter,
+                enableThinking, toolChoiceMode, ThinkingStyle.ENABLE_THINKING, null, TokenBudgetScope.UNKNOWN);
+    }
     /** 旧配置不发送服务特有的思考参数，保持已有接口兼容。 */
     public LlmConfig(String baseUrl, String apiKey, String model, double temperature, int maxTokens,
                      DecisionMode decisionMode, Integer requestTimeoutSeconds, TokenLimitParameter tokenLimitParameter) {
@@ -22,21 +29,15 @@ public record LlmConfig(String baseUrl, String apiKey, String model, double temp
         requestTimeoutSeconds = requestTimeoutSeconds == null ? 45 : requestTimeoutSeconds;
         tokenLimitParameter = tokenLimitParameter == null ? TokenLimitParameter.MAX_TOKENS : tokenLimitParameter;
         toolChoiceMode = toolChoiceMode == null ? ToolChoiceMode.REQUIRED : toolChoiceMode;
+        thinkingStyle = thinkingStyle == null ? ThinkingStyle.ENABLE_THINKING : thinkingStyle;
+        tokenBudgetScope = tokenBudgetScope == null ? TokenBudgetScope.UNKNOWN : tokenBudgetScope;
         if (requestTimeoutSeconds < 10 || requestTimeoutSeconds > 180)
             throw new IllegalArgumentException("请求超时须为 10 至 180 秒");
-        if (baseUrl == null || baseUrl.isBlank() || model == null || model.isBlank())
+        if (baseUrl == null || baseUrl.isBlank() || model == null || model.isBlank() || model.length() > 300)
             throw new IllegalArgumentException("Base URL and model are required");
         if (Double.isNaN(temperature) || temperature < 0 || temperature > 2 || maxTokens < 1 || maxTokens > 8192)
             throw new IllegalArgumentException("Invalid model parameters");
-        java.net.URI uri = java.net.URI.create(baseUrl);
-        if (!("http".equals(uri.getScheme()) || "https".equals(uri.getScheme())) || uri.getHost() == null
-                || uri.getUserInfo() != null || uri.getQuery() != null || uri.getFragment() != null)
-            throw new IllegalArgumentException("Base URL must be an HTTP(S) service root");
-        // 带密钥的远程 HTTP 会明文传输 Authorization；本机模型服务仍允许使用 HTTP。
-        String host = uri.getHost();
-        boolean loopback = "localhost".equalsIgnoreCase(host) || "127.0.0.1".equals(host)
-                || "::1".equals(host) || "[::1]".equals(host);
-        if ("http".equals(uri.getScheme()) && apiKey != null && !apiKey.isBlank() && !loopback)
-            throw new IllegalArgumentException("带 API Key 的远程模型服务必须使用 HTTPS");
+        var connection = new ModelConnection(baseUrl, apiKey);
+        baseUrl = connection.baseUrl(); apiKey = connection.apiKey();
     }
 }

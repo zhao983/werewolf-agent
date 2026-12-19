@@ -1,6 +1,11 @@
 import type { ObserverNote } from "./types";
 import type { ExperimentGame } from "./experiments";
 
+/** 旧版回填缓存只按实验编号保存，导入副本不能误删原记录的私有缓存。 */
+export function observerCacheKey(experimentId: string): string {
+  return `werewolf-observer-backfill:${experimentId}`;
+}
+
 /** 两个回放入口共用格式化，模型提供的决策摘要按普通文本显示。 */
 export function describeNote(note: ObserverNote): string {
   if (note.kind === "CLUE") {

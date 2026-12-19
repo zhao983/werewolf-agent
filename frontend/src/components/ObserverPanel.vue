@@ -6,6 +6,10 @@ import KnowledgeUsagePanel from "./KnowledgeUsagePanel.vue";
 import type { KnowledgeRun } from "../knowledge";
 import type { ExperimentAction } from "../experiments";
 import DiagnosticDetails from "./DiagnosticDetails.vue";
+import PlayerModelsPanel from "./PlayerModelsPanel.vue";
+import type { ModelSpec } from "../experiments";
+import MemoryPanel from "./MemoryPanel.vue";
+import type { MemoryRun } from "../memory";
 
 const props = defineProps<{
   notes: ObserverNote[] | null;
@@ -16,6 +20,8 @@ const props = defineProps<{
   knowledge?: KnowledgeRun | null;
   eventCount?: number;
   actions?: ExperimentAction[];
+  models?: Record<string, ModelSpec>;
+  memory?: MemoryRun | null;
 }>();
 const selectedPlayerId = defineModel<string>("selectedPlayerId", {
   default: "all",
@@ -57,6 +63,13 @@ const attempts = computed(() =>
         <option v-for="id in players" :key="id" :value="id">{{ id }}</option>
       </select>
     </div>
+    <PlayerModelsPanel v-if="models" :models="models" />
+    <MemoryPanel
+      :memory="memory"
+      :cursor="cursor"
+      :live="live"
+      :selected-player-id="selectedPlayerId"
+    />
     <p class="observer-description">
       这里展示玩家收到的私有线索和每步决策摘要，仅供用户观战；其他 Agent
       不会读取此面板。

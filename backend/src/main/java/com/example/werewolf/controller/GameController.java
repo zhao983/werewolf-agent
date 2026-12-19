@@ -34,7 +34,7 @@ public class GameController {
     public List<GameSummary> list(HttpServletRequest request) {
         HttpSession session = request.getSession(false);
         if (session == null) return List.of();
-        return service.list().stream().filter(game -> owns(session, game.gameId())).toList();
+        return service.list(id -> owns(session, id));
     }
 
     @GetMapping("/{id}")
@@ -63,6 +63,7 @@ public class GameController {
         session.setAttribute(OWNER_PREFIX + game.summary().gameId(), Boolean.TRUE);
         var data = service.snapshot(game.summary().gameId());
         experiments.recordGame(owner, data.config(), data.agentTypes(), data.game(), metadata);
+        service.markArchived(game.summary().gameId(), data.game());
         return game;
     }
 
@@ -72,7 +73,7 @@ public class GameController {
                             HttpServletRequest servletRequest, HttpServletResponse response) {
         requireOwner(id, servletRequest);
         String owner = access.getOrCreate(servletRequest, response);
-        try { return service.advance(id, request.command()); }
+        try { return service.advance(id, request.command(), request.requestId(), request.expectedActionId(), request.expectedRevision()); }
         finally { record(owner, id); }
     }
 
@@ -83,9 +84,25 @@ public class GameController {
         return service.allowRetry(id);
     }
 
+    /** 只有创建者可以终止对局，结束后立即更新持久化记录。 */
+    @PostMapping("/{id}/stop")
+    public GameView stop(@PathVariable String id, HttpServletRequest request, HttpServletResponse response) {
+        requireOwner(id, request);
+        String owner = access.getOrCreate(request, response);
+        try { return service.stop(id); }
+        finally { record(owner, id); }
+    }
+
     private void record(String owner, String id) {
-        var data = service.snapshot(id);
-        experiments.recordGame(owner, data.config(), data.agentTypes(), data.game());
+        if (experiments.isDeleted(id)) return;
+        try {
+            var data = service.snapshot(id);
+            experiments.recordGame(owner, data.config(), data.agentTypes(), data.game());
+            service.markArchived(id, data.game());
+        } catch (NoSuchElementException e) {
+            // 并发的结束响应可能晚于删除；已删除的记录不能由迟到响应恢复。
+            if (!experiments.isDeleted(id)) throw e;
+        }
     }
 
     private boolean owns(HttpSession session, String id) {
@@ -98,7 +115,12 @@ public class GameController {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "该对局只对创建它的浏览器会话开放");
     }
 
-    public record AdvanceRequest(AdvanceCommand command) { }
+    public record AdvanceRequest(AdvanceCommand command, String requestId, String expectedActionId, Long expectedRevision) {
+        public AdvanceRequest(AdvanceCommand command) { this(command, null, null, null); }
+    }
+    @ExceptionHandler(GameService.AdvanceConflict.class)
+    @ResponseStatus(HttpStatus.CONFLICT)
+    public Map<String, String> conflict(GameService.AdvanceConflict ex) { return Map.of("error", ex.getMessage(), "code", "STALE_ACTION"); }
 
     @ExceptionHandler(IllegalArgumentException.class)
     @ResponseStatus(HttpStatus.BAD_REQUEST)
@@ -114,5 +136,5 @@ public class GameController {
 
     @ExceptionHandler(UncheckedIOException.class)
     @ResponseStatus(HttpStatus.SERVICE_UNAVAILABLE)
-    public Map<String, String> storageError() { return Map.of("error", "对局状态已更新，但实验记录未能保存，请检查磁盘空间后刷新页面"); }
+    public Map<String, String> storageError() { return Map.of("error", "对局状态已更新，但实验记录未能保存，请检查磁盘空间后刷新页面", "code", "STORAGE_ERROR"); }
 }

@@ -11,16 +11,19 @@ import java.util.*;
 public final class ExperimentAnalysis {
     private ExperimentAnalysis() { }
     public record Filter(String group, String model, String config, String knowledgeMode,
-                          String knowledgeRevision, String source, String agentTypes) {
+                          String knowledgeRevision, String source, String agentTypes, String memoryMode) {
+        public Filter(String group, String model, String config, String knowledgeMode, String knowledgeRevision, String source, String agentTypes) {
+            this(group, model, config, knowledgeMode, knowledgeRevision, source, agentTypes, null);
+        }
         public static Filter local() { return new Filter(null, null, null, null, null, "LOCAL", null); }
     }
     public record Request(String nameA, String nameB, Filter groupA, Filter groupB) { }
     public record Options(List<String> groups, List<String> models, List<String> configs,
-                           List<String> knowledgeModes, List<String> knowledgeRevisions, List<String> agentTypes) { }
+                           List<String> knowledgeModes, List<String> knowledgeRevisions, List<String> agentTypes, List<String> memoryModes) { }
     public record Reference(String experimentId, String gameId, String name, String group, String source,
                              long seed, String status, String model, String knowledgeMode, String knowledgeRevision) { }
     public record Profiles(List<String> configs, List<String> models, List<String> agentTypes, List<String> engineVersions,
-                            List<String> knowledgeModes, List<String> knowledgeRevisions) { }
+                            List<String> knowledgeModes, List<String> knowledgeRevisions, List<String> memoryModes) { }
     public record Metrics(int matchedGames, int completedGames, int excludedGames, int duplicateGames,
                            int wolfWins, int goodWins, Double wolfWinRate, Double goodWinRate, Double averageDays,
                            long goodVotes, long goodVotesForWolf, Double goodVoteHitRate,
@@ -36,7 +39,18 @@ public final class ExperimentAnalysis {
     public static String configKey(GameConfig c) {
         return c.playerCount() + "/" + c.werewolves() + "/" + c.villagers() + "/" + c.seers() + "/" + c.witches();
     }
-    public static String model(GameSnapshot game) { return game.model() == null ? "" : game.model().model(); }
+    public static List<String> modelNames(GameSnapshot game) {
+        var names = game.seats().stream().map(game::modelFor).filter(Objects::nonNull)
+                .map(ModelSpec::model).distinct().sorted().toList();
+        return names.isEmpty() ? List.of("") : names;
+    }
+    public static String model(GameSnapshot game) { return String.join(" + ", modelNames(game)); }
+    /** 将座位及完整安全参数一起比较，避免互换模型后被误判为相同实验条件。 */
+    private static String modelProfile(GameSnapshot game) {
+        var profiles = game.seats().stream().filter(s -> game.modelFor(s) != null)
+                .map(s -> s.playerId() + "=" + game.modelFor(s)).toList();
+        return profiles.isEmpty() ? "无 LLM" : String.join("; ", profiles);
+    }
     public static String knowledgeMode(GameSnapshot game) {
         if (game.seats().stream().noneMatch(s -> s.agentType().equals("LLM"))) return "NOT_APPLICABLE";
         return game.knowledge() == null ? "UNKNOWN" : game.knowledge().mode().name();
@@ -44,14 +58,19 @@ public final class ExperimentAnalysis {
     public static String knowledgeRevision(GameSnapshot game) {
         return game.knowledge() == null || game.knowledge().snapshot() == null ? null : game.knowledge().snapshot().revision();
     }
+    public static String memoryMode(GameSnapshot game) {
+        if (game.seats().stream().noneMatch(s -> s.agentType().equals("LLM"))) return "NOT_APPLICABLE";
+        return game.memory() == null ? "UNKNOWN" : game.memory().mode().name();
+    }
     public static Options options(List<ExperimentRecord> records) {
         var samples = records.stream().flatMap(r -> r.games().stream().map(g -> new Sample(r, g))).toList();
         return new Options(sorted(records.stream().map(ExperimentRecord::group).toList()),
-                sorted(samples.stream().map(s -> model(s.game())).toList()),
+                sorted(samples.stream().flatMap(s -> modelNames(s.game()).stream()).toList()),
                 sorted(records.stream().map(r -> configKey(r.config())).toList()),
                 sorted(samples.stream().map(s -> knowledgeMode(s.game())).toList()),
                 sorted(samples.stream().map(s -> knowledgeRevision(s.game())).filter(Objects::nonNull).toList()),
-                sorted(records.stream().map(r -> String.join("/", r.agentTypes())).toList()));
+                sorted(records.stream().map(r -> String.join("/", r.agentTypes())).toList()),
+                sorted(samples.stream().map(s -> memoryMode(s.game())).toList()));
     }
     public static Comparison compare(List<ExperimentRecord> records, Request request) {
         if (request == null) throw new IllegalArgumentException("缺少对照条件");
@@ -66,6 +85,7 @@ public final class ExperimentAnalysis {
             notices.add("至少一组没有完成局，对应比例和平均值显示为暂无数据。");
         if (!first.profiles().configs().equals(second.profiles().configs())) notices.add("两组身份配置不同，胜率差异可能来自规则配置。");
         if (!first.profiles().models().equals(second.profiles().models())) notices.add("两组模型或模型参数不同，比较知识效果时请固定模型与参数。");
+        if (!first.profiles().memoryModes().equals(second.profiles().memoryModes())) notices.add("两组 Memory 模式不同，请结合记忆实验条件解释差异。");
         if (!first.profiles().agentTypes().equals(second.profiles().agentTypes())) notices.add("两组座位 Agent 配置不同，请结合控制方式分析。");
         if (!first.profiles().engineVersions().equals(second.profiles().engineVersions())) notices.add("两组引擎版本不同，请核对规则和提示版本。");
         for (Cohort cohort : List.of(first, second)) {
@@ -85,7 +105,9 @@ public final class ExperimentAnalysis {
             throw new IllegalArgumentException("知识模式筛选无效");
         if (f.knowledgeRevision() != null && !f.knowledgeRevision().matches("[0-9a-f]{64}"))
             throw new IllegalArgumentException("知识版本筛选无效");
-        return new Filter(f.group(), f.model(), f.config(), f.knowledgeMode(), f.knowledgeRevision(), f.source() == null ? "LOCAL" : f.source(), f.agentTypes());
+        if (f.memoryMode() != null && !Set.of("NONE", "STRUCTURED", "NOT_APPLICABLE", "UNKNOWN").contains(f.memoryMode()))
+            throw new IllegalArgumentException("Memory 模式筛选无效");
+        return new Filter(f.group(), f.model(), f.config(), f.knowledgeMode(), f.knowledgeRevision(), f.source() == null ? "LOCAL" : f.source(), f.agentTypes(), f.memoryMode());
     }
     private static String label(String text, String fallback) {
         String value = text == null || text.isBlank() ? fallback : text.strip(); length(value, 80); return value;
@@ -104,8 +126,8 @@ public final class ExperimentAnalysis {
             if (!source || !same(filter.group(), record.group()) || !same(filter.config(), configKey(record.config()))
                     || !same(filter.agentTypes(), String.join("/", record.agentTypes()))) continue;
             for (var game : record.games()) {
-                if (!same(filter.model(), model(game)) || !same(filter.knowledgeMode(), knowledgeMode(game))
-                        || !same(filter.knowledgeRevision(), knowledgeRevision(game))) continue;
+                if ((filter.model() != null && !modelNames(game).contains(filter.model())) || !same(filter.knowledgeMode(), knowledgeMode(game))
+                        || !same(filter.knowledgeRevision(), knowledgeRevision(game)) || !same(filter.memoryMode(), memoryMode(game))) continue;
                 if (distinct.putIfAbsent(game.gameId(), new Sample(record, game)) != null) duplicates++;
             }
         }
@@ -140,15 +162,12 @@ public final class ExperimentAnalysis {
                 retries, llmDecisions, ratio(decisionMillis, llmDecisions), ratio(requests, api), reported, ratio(reported, api),
                 reported == 0 ? null : tokens, ratio(tokens, reported));
         Profiles profiles = new Profiles(sorted(complete.stream().map(s -> configKey(s.record().config())).toList()),
-                sorted(complete.stream().map(s -> s.game().model() == null ? "无 LLM" : model(s.game()) +
-                        " | temperature=" + s.game().model().temperature() + " | maxTokens=" + s.game().model().maxTokens() +
-                        " | decisionMode=" + s.game().model().decisionMode() + " | thinking=" + s.game().model().enableThinking()
-                        + " | toolChoice=" + s.game().model().toolChoiceMode() + " | timeout=" + s.game().model().requestTimeoutSeconds() +
-                        " | tokenLimitParameter=" + s.game().model().tokenLimitParameter()).toList()),
+                sorted(complete.stream().map(s -> modelProfile(s.game())).toList()),
                 sorted(complete.stream().map(s -> String.join("/", s.record().agentTypes())).toList()),
                 sorted(complete.stream().map(s -> s.record().engineVersion()).toList()),
                 sorted(complete.stream().map(s -> knowledgeMode(s.game())).toList()),
-                sorted(complete.stream().map(s -> knowledgeRevision(s.game())).filter(Objects::nonNull).toList()));
+                sorted(complete.stream().map(s -> knowledgeRevision(s.game())).filter(Objects::nonNull).toList()),
+                sorted(complete.stream().map(s -> memoryMode(s.game())).toList()));
         var references = selection.games().stream().map(s -> new Reference(s.record().id(), s.game().gameId(), s.record().name(), s.record().group(),
                 s.record().source(), s.game().seed(), s.game().status(), model(s.game()), knowledgeMode(s.game()), knowledgeRevision(s.game()))).toList();
         return new Cohort(name, filter, metrics, profiles, references);

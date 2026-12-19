@@ -6,6 +6,7 @@ import {
   type AnalysisFilter,
   type AnalysisOptions,
 } from "../analysis";
+import { memoryModeLabel } from "../memory";
 defineProps<{ options: AnalysisOptions; includeSource?: boolean }>();
 const filter = defineModel<AnalysisFilter>({ required: true });
 </script>
@@ -20,7 +21,10 @@ const filter = defineModel<AnalysisFilter>({ required: true });
       </select></label
     >
     <label
-      >模型<select v-model="filter.model">
+      >包含模型<select
+        v-model="filter.model"
+        title="按对局中包含的模型筛选；混合模型对局也会匹配"
+      >
         <option :value="null">全部模型</option>
         <option v-for="model in options.models" :key="model" :value="model">
           {{ model || "无 LLM" }}
@@ -44,6 +48,17 @@ const filter = defineModel<AnalysisFilter>({ required: true });
           :value="mode"
         >
           {{ modeLabel[mode] ?? mode }}
+        </option>
+      </select></label
+    >
+    <label
+      >局内 Memory<select
+        v-model="filter.memoryMode"
+        aria-label="筛选 Memory 模式"
+      >
+        <option :value="null">全部 Memory 模式</option>
+        <option v-for="mode in options.memoryModes" :key="mode" :value="mode">
+          {{ memoryModeLabel[mode] ?? mode }}
         </option>
       </select></label
     >

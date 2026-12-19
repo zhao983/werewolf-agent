@@ -20,9 +20,11 @@ public final class GameState {
     private final Map<String, List<String>> privateInformation = new HashMap<>();
     private final List<ObserverNote> observerNotes = new ArrayList<>();
     private final List<ActionRecord> actionRecords = new ArrayList<>();
+    private final com.example.werewolf.memory.GameMemory.Book memory = new com.example.werewolf.memory.GameMemory.Book();
     private int dayNumber = 1;
     private GamePhase phase = GamePhase.GAME_START;
     private GameResult result = GameResult.ONGOING;
+    private String endedAt;
     private List<String> lastNightDeaths = List.of();
     // 多女巫局中药剂属于具体玩家，而不是整局共用。
     private final Map<String, Boolean> antidotes = new HashMap<>();
@@ -57,17 +59,25 @@ public final class GameState {
     public List<String> getPrivateInformation(String id) { return List.copyOf(privateInformation.getOrDefault(id, List.of())); }
     public List<ObserverNote> getObserverNotes() { return List.copyOf(observerNotes); }
     public List<ActionRecord> getActionRecords() { return List.copyOf(actionRecords); }
+    public com.example.werewolf.memory.GameMemory.Run getMemory() { return memory.export(); }
+    com.example.werewolf.memory.GameMemory.Book memoryBook() { return memory; }
     int nextActionSequence() { return actionRecords.size() + 1; }
     void recordAction(ActionRecord record) { actionRecords.add(record); }
     public int getDayNumber() { return dayNumber; }
     public GamePhase getPhase() { return phase; }
     public GameResult getResult() { return result; }
+    public String getEndedAt() { return endedAt; }
     public List<String> getLastNightDeaths() { return lastNightDeaths; }
     public boolean isAntidoteAvailable(String witchId) { return antidotes.getOrDefault(witchId, false); }
     public boolean isPoisonAvailable(String witchId) { return poisons.getOrDefault(witchId, false); }
 
     void phase(GamePhase value) { phase = value; }
-    void result(GameResult value) { result = value; }
+    void result(GameResult value) {
+        // 首次结束时固定时间，刷新、重新保存或重复点击结束不能延长实验耗时。
+        if (result == GameResult.ONGOING && value != GameResult.ONGOING)
+            endedAt = java.time.Instant.now().toString();
+        result = value;
+    }
     void nextDay() { dayNumber++; }
     void lastNightDeaths(List<String> value) { lastNightDeaths = List.copyOf(value); }
     void event(String type, String actor, String target, String text) {

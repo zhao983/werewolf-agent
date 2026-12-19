@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { experimentApi } from "../experiments";
 import ObserverPanel from "../components/ObserverPanel.vue";
+import PlayerModelsPanel from "../components/PlayerModelsPanel.vue";
 import { useLabStore } from "../store";
 import {
   phaseName,
@@ -28,6 +29,23 @@ let autoTimer: ReturnType<typeof setTimeout> | undefined;
 let autoRun = 0;
 const game = computed(() => store.current);
 const observer = computed(() => store.observer);
+// 新接口提供当前冻结配置；旧服务只依据同阶段最后失败记录显示，不从页面设置推测本局参数。
+const pausedDecision = computed(() => {
+  if (observer.value?.currentDecision) return observer.value.currentDecision;
+  const last = observer.value?.actions
+    ?.slice()
+    .reverse()
+    .find(
+      (a) =>
+        a.day === game.value?.summary.days &&
+        a.phase === game.value?.summary.phase,
+    );
+  const model =
+    last && last.status !== "VALID"
+      ? observer.value?.models?.[last.playerId]
+      : null;
+  return last && model ? { playerId: last.playerId, model } : null;
+});
 const events = computed(() => game.value?.events ?? []);
 const live = computed(() => game.value?.summary.result === "ONGOING");
 const current = computed(() => events.value[cursor.value]);
@@ -39,14 +57,18 @@ const visibleEvents = computed(() =>
 const isNight = computed(
   () => current.value?.phase.startsWith("NIGHT") ?? false,
 );
-const finished = computed(() => current.value?.type === "GAME_OVER");
+const finished = computed(() =>
+  ["GAME_OVER", "GAME_STOPPED"].includes(current.value?.type ?? ""),
+);
 const secretsVisible = computed(
   () => !live.value && (reveal.value || finished.value),
 );
 const winnerText = computed(() =>
   game.value?.summary.result === "WEREWOLF_WIN"
     ? "狼人阵营获胜"
-    : "好人阵营获胜",
+    : game.value?.summary.result === "CANCELLED"
+      ? "对局已终止 · 无胜负"
+      : "好人阵营获胜",
 );
 
 // 回放时由事件重建当时的存活状态；进行中的对局始终停在最新事件。
@@ -133,10 +155,13 @@ function toggle() {
     else stop();
   }, 750);
 }
-async function advance(command: AdvanceCommand) {
+async function advance(
+  command: AdvanceCommand,
+  allowTransportReplay: () => boolean = () => true,
+) {
   if (!game.value || store.busy) return false;
   const id = game.value.summary.gameId;
-  const ok = await store.advanceGame(id, command);
+  const ok = await store.advanceGame(id, command, allowTransportReplay);
   if (ok && route.params.id === id && game.value?.summary.gameId === id) {
     stop();
     cursor.value = (store.current?.events.length ?? 1) - 1;
@@ -169,13 +194,36 @@ async function autoStep(run: number, id: string) {
     return;
   }
   // 必须等待整次行动及观战数据刷新完成，不能用固定间隔并发请求多个 Agent。
-  const ok = await advance(command);
+  const actionId = game.value.nextActionId;
+  const ok = await advance(
+    command,
+    () => run === autoRun && autoAdvancing.value && route.params.id === id,
+  );
   if (run !== autoRun || !autoAdvancing.value) return;
   if (!ok || !live.value) {
+    if (
+      !ok &&
+      live.value &&
+      actionId &&
+      game.value?.nextActionId === actionId &&
+      store.advanceFailure?.confirmedUncommitted &&
+      store.advanceFailure.code === "TOKEN_LIMIT" &&
+      game.value.recovery?.automaticRetryAvailable &&
+      !game.value.retryBlocked
+    ) {
+      autoNotice.value =
+        "本次截断动作确认未提交，将以原配置和原上限有限重试一次；这会产生额外一次调用。再次截断即暂停，不自动解除保护。";
+      autoTimer = setTimeout(() => {
+        void autoStep(run, id);
+      }, 1500);
+      return;
+    }
     stopAutoAdvance();
     autoNotice.value = ok
       ? "对局已结束，自动推进已停止。"
-      : "推进失败，自动推进已暂停，请查看错误后手动重试。";
+      : store.advanceFailure?.code === "TOKEN_LIMIT"
+        ? "输出预算连续截断，自动推进已暂停；解除保护不会增加本局预算。请先核对推理参数，避免反复点击。"
+        : "推进结果未能安全确认或当前请求失败，自动推进已暂停，请先查看状态与诊断。";
     return;
   }
   autoTimer = setTimeout(() => {
@@ -207,7 +255,25 @@ async function allowRetry() {
   if (!game.value || store.busy) return;
   stopAutoAdvance();
   if (await store.allowGameRetry(game.value.summary.gameId))
-    autoNotice.value = "已解除重试保护，可手动重试或重新开启自动推进。";
+    autoNotice.value =
+      "已解除重试保护；仅重置失败计数，不修改当前行动、模型或预算。相同预算反复截断时不会自动循环重试。";
+}
+async function endGame() {
+  if (!game.value || store.stoppingGameId) return;
+  if (
+    !window.confirm("确定结束这场对局？结束后无法继续，已有过程会保存供回放。")
+  )
+    return;
+  const id = game.value.summary.gameId;
+  stopAutoAdvance();
+  stop();
+  if (await store.stopGame(id)) {
+    if (route.params.id === id && game.value?.summary.gameId === id) {
+      resetCursor();
+      cursor.value = events.value.length - 1;
+      autoNotice.value = "对局已结束，已有过程已保存。";
+    }
+  }
 }
 function resetCursor() {
   cursor.value = live.value ? Math.max(0, events.value.length - 1) : 0;
@@ -288,6 +354,29 @@ onBeforeUnmount(() => {
         {{ winnerText }}
       </div>
     </div>
+    <section
+      v-if="live && (game.retryBlocked || game.recovery?.code || store.error)"
+      class="panel decision-recovery"
+    >
+      <h2>当前行动诊断与恢复</h2>
+      <p v-if="game.recovery">
+        错误分类 {{ game.recovery.code }} · 连续失败
+        {{ game.recovery.consecutiveFailures }} 次 · 本行动累计截断
+        {{ game.recovery.tokenLimitFailures }} 次
+      </p>
+      <p>
+        HTTP 200
+        只表示服务返回了响应；输出截断时该动作不会提交。仅在确认动作未提交且有行动栅栏时允许一次有限恢复，相同预算再次截断即暂停。
+      </p>
+      <PlayerModelsPanel
+        v-if="pausedDecision"
+        :models="{ [pausedDecision.playerId]: pausedDecision.model }"
+      />
+      <p>
+        这里展示本局冻结的配置。AI
+        设置页的修改只影响新对局；解除保护只重置失败计数，不改变本局上限或降低推理。本局没有自动调整预算，不要反复解除保护重试同一问题。
+      </p>
+    </section>
     <div class="replay-banner" :class="isNight ? 'night' : 'day'">
       <div class="moon-symbol">{{ isNight ? "☾" : "☼" }}</div>
       <div>
@@ -335,6 +424,13 @@ onBeforeUnmount(() => {
         }}
       </p>
       <div class="progress-actions">
+        <button
+          class="subtle-button danger-button"
+          :disabled="!!store.stoppingGameId"
+          @click="endGame"
+        >
+          {{ store.stoppingGameId ? "正在结束…" : "结束对局" }}
+        </button>
         <button
           v-if="game.nextCommand === 'NEXT_ACTION'"
           class="primary-button"
@@ -469,6 +565,8 @@ onBeforeUnmount(() => {
           :live="live"
           :knowledge="observer?.knowledge"
           :actions="observer?.actions"
+          :models="observer?.models"
+          :memory="observer?.memory"
           :event-count="events.length"
         />
         <div v-if="!live" class="panel timeline-panel">

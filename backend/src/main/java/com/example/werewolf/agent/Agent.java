@@ -11,4 +11,7 @@ public interface Agent {
     default boolean retryBlocked() { return false; }
     /** 用户明确恢复重试，仅解除请求保护，不执行或跳过游戏行动。 */
     default void allowRetry() { }
+    /** 只供用户控制有限恢复；不自动解除保护，不改变当前行动或模型参数。 */
+    default Recovery recovery() { return null; }
+    record Recovery(DecisionDiagnostic.Code code, int consecutiveFailures, int tokenLimitFailures, boolean automaticRetryAvailable) { }
 }

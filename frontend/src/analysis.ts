@@ -15,6 +15,7 @@ export interface AnalysisFilter {
   knowledgeRevision: string | null;
   source: string;
   agentTypes: string | null;
+  memoryMode: string | null;
 }
 export interface AnalysisOptions {
   groups: string[];
@@ -23,6 +24,7 @@ export interface AnalysisOptions {
   knowledgeModes: string[];
   knowledgeRevisions: string[];
   agentTypes: string[];
+  memoryModes: string[];
 }
 export interface AnalysisMetrics {
   matchedGames: number;
@@ -78,6 +80,7 @@ export interface AnalysisCohort {
     engineVersions: string[];
     knowledgeModes: string[];
     knowledgeRevisions: string[];
+    memoryModes: string[];
   };
 }
 export interface AnalysisRequest {
@@ -100,6 +103,7 @@ export const emptyOptions = (): AnalysisOptions => ({
   knowledgeModes: [],
   knowledgeRevisions: [],
   agentTypes: [],
+  memoryModes: [],
 });
 export const emptyFilter = (): AnalysisFilter => ({
   group: null,
@@ -109,6 +113,7 @@ export const emptyFilter = (): AnalysisFilter => ({
   knowledgeRevision: null,
   source: "LOCAL",
   agentTypes: null,
+  memoryMode: null,
 });
 export const modeLabel: Record<string, string> = {
   NONE: "关闭知识",

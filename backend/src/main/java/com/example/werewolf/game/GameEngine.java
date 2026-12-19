@@ -111,9 +111,18 @@ public final class GameEngine {
         private final Set<String> poisonedTargets = new LinkedHashSet<>();
         private String wolfTarget;
         private boolean dayResolved;
+        // 独立锁让结束请求无需等待模型占用的会话锁；线程引用只在请求执行期间有效。
+        private final Object executionLock = new Object();
+        private volatile boolean stopRequested;
+        private Thread executingThread;
 
         private GameSession(GameState state) { this.state = state; }
         public GameState getState() { return state; }
+        /** 只在开局时启用指定玩家的记忆；Random/Rule 默认保持原行为。 */
+        public synchronized void configureMemory(com.example.werewolf.memory.GameMemory.Mode mode, Set<String> players) {
+            if (!state.getActionRecords().isEmpty()) throw new IllegalArgumentException("对局开始后不能修改 Memory 模式");
+            state.memoryBook().configure(mode, players);
+        }
 
         public synchronized String getNextActorId() {
             return actorIndex < actors.size() ? actors.get(actorIndex).getId() : null;
@@ -126,17 +135,48 @@ public final class GameEngine {
         }
 
         public synchronized void advance(AdvanceCommand command) {
-            if (command == null || command != getAvailableCommand())
-                throw new IllegalArgumentException("当前阶段不允许该推进指令；应使用 " + getAvailableCommand());
-            if (command == AdvanceCommand.NEXT_ACTION && retryBlocked())
-                throw new IllegalStateException("本次行动已连续失败3次，已暂停模型请求；请先查看诊断，再点击‘解除重试保护’");
-            switch (command) {
-                case NEXT_ACTION -> actNext();
-                case COMPLETE_PHASE -> completePhase();
-                case END_DAY -> endDay();
-                default -> throw new IllegalArgumentException("对局已结束");
+            synchronized (executionLock) {
+                if (stopRequested) { finishStop(); throw new IllegalArgumentException("对局已结束"); }
+                executingThread = Thread.currentThread();
+            }
+            try {
+                if (command == null || command != getAvailableCommand())
+                    throw new IllegalArgumentException("当前阶段不允许该推进指令；应使用 " + getAvailableCommand());
+                if (command == AdvanceCommand.NEXT_ACTION && retryBlocked())
+                    throw new IllegalStateException("本次行动已连续失败3次，已暂停模型请求；请先查看诊断，再点击‘解除重试保护’");
+                switch (command) {
+                    case NEXT_ACTION -> actNext();
+                    case COMPLETE_PHASE -> completePhase();
+                    case END_DAY -> endDay();
+                    default -> throw new IllegalArgumentException("对局已结束");
+                }
+            } catch (StopRequested ignored) {
+                // 已经返回的模型响应不执行，停止不伪装为失败或阵营胜利。
+                finishStop();
+            } finally {
+                synchronized (executionLock) {
+                    executingThread = null;
+                    if (stopRequested) Thread.interrupted();
+                }
+                if (stopRequested) finishStop();
             }
         }
+
+        /** 可在模型等待时调用；中断本机等待不保证第三方服务停止计费。重复结束保持原结果。 */
+        public void stop() {
+            synchronized (executionLock) {
+                stopRequested = true;
+                if (executingThread != null) executingThread.interrupt();
+            }
+            synchronized (this) { finishStop(); }
+        }
+        private void finishStop() {
+            if (state.getResult() != GameResult.ONGOING) return;
+            state.result(GameResult.CANCELLED);
+            state.phase(GamePhase.GAME_OVER);
+            state.event("GAME_STOPPED", null, null, "用户已终止对局，无阵营获胜；已有过程保留供回放。");
+        }
+        private static final class StopRequested extends RuntimeException { }
 
         /** 在玩家行动开始前检查保护，阻止连续点击产生新的请求或重复失败记录。 */
         public synchronized boolean retryBlocked() {
@@ -145,6 +185,9 @@ public final class GameEngine {
         public synchronized void allowRetry() {
             if (!retryBlocked()) throw new IllegalArgumentException("当前行动没有触发重试保护");
             actors.get(actorIndex).getAgent().allowRetry();
+        }
+        public synchronized Agent.Recovery decisionRecovery() {
+            return getAvailableCommand() == AdvanceCommand.NEXT_ACTION ? actors.get(actorIndex).getAgent().recovery() : null;
         }
 
         private void enterPhase(GamePhase phase) {
@@ -180,21 +223,21 @@ public final class GameEngine {
         private void actWolf(Player actor) {
             List<String> targets = alive(state).stream().filter(p -> p.getRole() != Role.WEREWOLF)
                     .map(Player::getId).toList();
-            AgentResponse response = act(actor, List.of(ActionType.KILL, ActionType.PASS),
-                    Map.of(ActionType.KILL, targets), null);
-            if (response.action() == ActionType.KILL) wolfVotes.add(response.targetPlayerId());
-            state.event("WOLF_VOTE", actor.getId(), response.targetPlayerId(),
-                    actor.getName() + " -> " + response.action() + " " + response.targetPlayerId());
+            act(actor, List.of(ActionType.KILL, ActionType.PASS), Map.of(ActionType.KILL, targets), null, response -> {
+                if (response.action() == ActionType.KILL) wolfVotes.add(response.targetPlayerId());
+                state.event("WOLF_VOTE", actor.getId(), response.targetPlayerId(),
+                        actor.getName() + " -> " + response.action() + " " + response.targetPlayerId());
+                });
         }
 
         private void actSeer(Player actor) {
-            AgentResponse response = act(actor, List.of(ActionType.CHECK),
-                    Map.of(ActionType.CHECK, otherAliveIds(state, actor)), null);
-            Player target = player(state, response.targetPlayerId());
-            String result = target.getRole() == Role.WEREWOLF ? "WEREWOLF" : "GOOD";
-            state.privateInfo(actor.getId(), "Night " + state.getDayNumber() + ": " + target.getId() + " is " + result);
-            state.event("SEER_CHECK", actor.getId(), target.getId(),
-                    actor.getName() + " checks " + target.getName() + ": " + result);
+            act(actor, List.of(ActionType.CHECK), Map.of(ActionType.CHECK, otherAliveIds(state, actor)), null, response -> {
+                Player target = player(state, response.targetPlayerId());
+                String result = target.getRole() == Role.WEREWOLF ? "WEREWOLF" : "GOOD";
+                state.privateInfo(actor.getId(), "Night " + state.getDayNumber() + ": " + target.getId() + " is " + result);
+                state.event("SEER_CHECK", actor.getId(), target.getId(),
+                        actor.getName() + " checks " + target.getName() + ": " + result);
+                });
         }
 
         private void actWitch(Player actor) {
@@ -212,38 +255,39 @@ public final class GameEngine {
                     targets.put(ActionType.POISON, poisonTargets);
                 }
             }
-            AgentResponse response = act(actor, actions, targets, wolfTarget);
-            if (response.action() == ActionType.SAVE) {
-                state.useAntidote(actor.getId());
-                savedTargets.add(response.targetPlayerId());
-            } else if (response.action() == ActionType.POISON) {
-                state.usePoison(actor.getId());
-                poisonedTargets.add(response.targetPlayerId());
-            }
-            state.event("WITCH_ACTION", actor.getId(), response.targetPlayerId(),
-                    actor.getName() + " chooses " + response.action() +
-                            (response.targetPlayerId() == null ? "" : " " + response.targetPlayerId()));
+            act(actor, actions, targets, wolfTarget, response -> {
+                if (response.action() == ActionType.SAVE) {
+                    state.useAntidote(actor.getId());
+                    savedTargets.add(response.targetPlayerId());
+                } else if (response.action() == ActionType.POISON) {
+                    state.usePoison(actor.getId());
+                    poisonedTargets.add(response.targetPlayerId());
+                }
+                state.event("WITCH_ACTION", actor.getId(), response.targetPlayerId(),
+                        actor.getName() + " chooses " + response.action() +
+                                (response.targetPlayerId() == null ? "" : " " + response.targetPlayerId()));
+                });
         }
 
         private void actSpeaker(Player actor) {
-            AgentResponse response = act(actor, List.of(ActionType.SPEAK), Map.of(), null);
-            String speech = response.speech().strip();
-            state.publicMessage(new GameMessage(state.getDayNumber(), actor.getId(), speech));
-            state.event("PLAYER_SPEAK", actor.getId(), null, actor.getName() + ": " + speech);
+            act(actor, List.of(ActionType.SPEAK), Map.of(), null, response -> {
+                String speech = response.speech().strip();
+                state.publicMessage(new GameMessage(state.getDayNumber(), actor.getId(), speech));
+                state.event("PLAYER_SPEAK", actor.getId(), null, actor.getName() + ": " + speech);
+                });
         }
 
         private void actVoter(Player actor) {
-            AgentResponse response = act(actor, List.of(ActionType.VOTE),
-                    Map.of(ActionType.VOTE, otherAliveIds(state, actor)), null);
-            dayVotes.add(response.targetPlayerId());
-            state.event("VOTE", actor.getId(), response.targetPlayerId(),
-                    actor.getName() + " -> " + response.targetPlayerId());
+            act(actor, List.of(ActionType.VOTE), Map.of(ActionType.VOTE, otherAliveIds(state, actor)), null, response -> {
+                dayVotes.add(response.targetPlayerId());
+                state.event("VOTE", actor.getId(), response.targetPlayerId(),
+                        actor.getName() + " -> " + response.targetPlayerId());
+                });
         }
 
-        private AgentResponse act(Player actor, List<ActionType> actions,
-                                  Map<ActionType, List<String>> targets, String attack) {
+        private AgentContext contextFor(Player actor, List<ActionType> actions, Map<ActionType, List<String>> targets, String attack) {
             // 构造不可变信息视图；绝不把完整 GameState 交给 Agent 或模型。
-            AgentContext context = new AgentContext(actor.getId(), actor.getRole(), state.getPhase(),
+            return new AgentContext(actor.getId(), actor.getRole(), state.getPhase(),
                     state.getDayNumber(), alive(state).stream().map(Player::getId).toList(),
                     state.getPublicMessages(), state.getPrivateInformation(actor.getId()), actions, targets,
                     attack, state.getConfig(),
@@ -255,14 +299,33 @@ public final class GameEngine {
                             .map(a -> new com.example.werewolf.agent.PersonalAction(a.day(), a.phase(), a.action(), a.targetPlayerId())).toList(),
                     actor.getRole() == Role.WITCH ? state.isAntidoteAvailable(actor.getId()) : null,
                     actor.getRole() == Role.WITCH ? state.isPoisonAvailable(actor.getId()) : null);
+        }
+        private void act(Player actor, List<ActionType> actions, Map<ActionType, List<String>> targets,
+                         String attack, Consumer<AgentResponse> apply) {
+            AgentContext visible = contextFor(actor, actions, targets, attack);
+            var input = state.memoryBook().input(visible, Math.max(0, state.getEvents().size() - 1), state.nextActionSequence());
+            AgentContext context = visible.withMemory(input);
             AgentResponse response = null;
             long started = System.nanoTime();
             String status = "ERROR";
             try {
                 response = actor.getAgent().act(context);
-                status = "INVALID";
-                ActionValidator.validate(context, response);
-                status = "VALID";
+                // 模型等待不持有执行锁；检查结束和提交规则副作用在同一临界区内完成。
+                synchronized (executionLock) {
+                    if (stopRequested) { status = "CANCELLED"; throw new StopRequested(); }
+                    status = "INVALID";
+                    ActionValidator.validate(context, response);
+                    String choice = response.action() + (response.targetPlayerId() == null ? "" : " → " + response.targetPlayerId());
+                    String reason = response.reasoning() == null ? "" : response.reasoning().strip();
+                    if (reason.length() > 300) reason = reason.substring(0, 300) + "…";
+                    // 决策摘要仍只写给观战用户；其他 Agent 不能读取。
+                    state.observerNote(actor.getId(), "DECISION", choice + (reason.isEmpty() ? "" : "｜" + reason));
+                    apply.accept(response);
+                    status = "VALID";
+                }
+            } catch (RuntimeException e) {
+                if (stopRequested) { status = "CANCELLED"; throw new StopRequested(); }
+                throw e;
             } finally {
                 // 失败尝试同样记录，但不推进玩家索引；用户重试仍是同一个合法行动位置。
                 String target = response == null ? null : response.targetPlayerId();
@@ -272,13 +335,10 @@ public final class GameEngine {
                         response == null ? null : response.action(), target, status,
                         Math.round((System.nanoTime() - started) / 1_000.0) / 1_000.0, actor.getAgent().lastMetrics(),
                         actor.getAgent().lastDiagnostics()));
+                // 只在合法行动完整提交后接纳判断；失败与取消仅保留当时的输入快照。
+                if (status.equals("VALID")) state.memoryBook().committed(contextFor(actor, actions, targets, attack), input,
+                        response.memoryUpdate(), Math.max(0, state.getEvents().size() - 1), state.getActionRecords().size());
             }
-            // 决策说明与私密行动仅进入观战记录，不能进入公共发言或其他 Agent 的输入。
-            String choice = response.action() + (response.targetPlayerId() == null ? "" : " → " + response.targetPlayerId());
-            String reason = response.reasoning() == null ? "" : response.reasoning().strip();
-            if (reason.length() > 300) reason = reason.substring(0, 300) + "…";
-            state.observerNote(actor.getId(), "DECISION", choice + (reason.isEmpty() ? "" : "｜" + reason));
-            return response;
         }
 
         private void completePhase() {

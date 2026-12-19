@@ -21,6 +21,64 @@ public final class ExperimentImport {
     private static final Set<String> AGENTS = Set.of("RANDOM", "RULE", "LLM");
     private ExperimentImport() { }
 
+    /** 新旧模型字段使用相同校验，导入只恢复参数展示，不恢复连接凭据。 */
+    private static void validateModel(ModelSpec model) {
+        if (model == null) return;
+        text(model.model(), 300);
+        require(Double.isFinite(model.temperature()) && model.temperature() >= 0 && model.temperature() <= 2
+                && model.maxTokens() >= 1 && model.maxTokens() <= 100_000, "模型比较参数无效");
+        require(model.requestTimeoutSeconds() >= 10 && model.requestTimeoutSeconds() <= 180, "模型超时参数无效");
+    }
+
+    /** 私有 Memory 只供回放；对引用、长度和数量做边界校验，不从导入内容恢复可执行会话。 */
+    private static void validateMemory(GameSnapshot game) {
+        var run = game.memory(); if (run == null) return;
+        require(run.mode() != null && run.snapshots().size() <= com.example.werewolf.memory.GameMemory.MAX_HISTORY
+                && run.discardedSnapshots() >= 0, "Memory 记录数量无效");
+        require(run.mode() != com.example.werewolf.memory.GameMemory.Mode.NONE || run.snapshots().isEmpty(), "关闭 Memory 的记录不能包含快照");
+        Set<String> all = game.seats().stream().map(Seat::playerId).collect(java.util.stream.Collectors.toSet());
+        int lastIndex = -1;
+        long memoryBytes = 0;
+        for (var snapshot : run.snapshots()) {
+            Seat owner = game.seats().stream().filter(s -> s.playerId().equals(snapshot.playerId())).findFirst().orElseThrow();
+            require(owner.agentType().equals("LLM") && snapshot.day() >= 1 && snapshot.day() <= game.days()
+                    && snapshot.phase() != null && snapshot.eventIndex() >= 0 && snapshot.eventIndex() >= lastIndex && snapshot.eventIndex() < game.events().size()
+                    && snapshot.actionSequence() >= 1 && snapshot.actionSequence() <= game.actions().size()
+                    && Set.of("INPUT", "COMMITTED").contains(snapshot.stage()), "Memory 快照位置无效");
+            lastIndex = snapshot.eventIndex();
+            var action = game.actions().get(snapshot.actionSequence() - 1);
+            require(action.playerId().equals(snapshot.playerId()) && action.day() == snapshot.day() && action.phase() == snapshot.phase()
+                    && (!snapshot.stage().equals("COMMITTED") || action.status().equals("VALID")), "Memory 与行动记录不一致");
+            text(snapshot.summary(), 240); text(snapshot.updateStatus(), 40);
+            require(Set.of("UNCHANGED", "NO_UPDATE", "UPDATED", "IGNORED_INVALID").contains(snapshot.updateStatus())
+                    && snapshot.facts().size() <= com.example.werewolf.memory.GameMemory.MAX_FACTS
+                    && snapshot.beliefs().size() <= all.size(), "Memory 内容数量无效");
+            Set<String> alive = new HashSet<>(snapshot.alivePlayerIds()), dead = new HashSet<>(snapshot.deadPlayerIds());
+            Set<String> partition = new HashSet<>(alive); partition.addAll(dead);
+            require(partition.equals(all) && Collections.disjoint(alive, dead)
+                    && alive.size() == snapshot.alivePlayerIds().size() && dead.size() == snapshot.deadPlayerIds().size(), "Memory 生死名单无效");
+            require(owner.role() == Role.WITCH || snapshot.antidoteAvailable() == null && snapshot.poisonAvailable() == null, "Memory 药剂所属无效");
+            Set<String> ids = new HashSet<>();
+            for (var fact : snapshot.facts()) {
+                text(fact.id(), 80); text(fact.kind(), 40); text(fact.text(), 200);
+                require(ids.add(fact.id()) && fact.day() >= 1 && fact.day() <= snapshot.day() && fact.source() != null
+                        && (fact.actorId() == null || all.contains(fact.actorId())) && (fact.targetPlayerId() == null || all.contains(fact.targetPlayerId())), "Memory 事实引用无效");
+                require(fact.source() != com.example.werewolf.memory.GameMemory.Source.OWN_ACTION || snapshot.playerId().equals(fact.actorId()), "Memory 混入他人私有行动");
+                require(fact.source() != com.example.werewolf.memory.GameMemory.Source.PRIVATE || fact.actorId() == null || snapshot.playerId().equals(fact.actorId()), "Memory 私有线索所属无效");
+            }
+            Set<String> targets = new HashSet<>();
+            for (var belief : snapshot.beliefs()) {
+                text(belief.reason(), 160);
+                require(all.contains(belief.targetPlayerId()) && !belief.targetPlayerId().equals(snapshot.playerId())
+                        && targets.add(belief.targetPlayerId()) && belief.alignment() != null && Double.isFinite(belief.confidence())
+                        && belief.confidence() >= 0 && belief.confidence() <= 1 && !belief.evidenceIds().isEmpty()
+                        && belief.evidenceIds().size() <= 4 && ids.containsAll(belief.evidenceIds()), "Memory 判断或证据引用无效");
+            }
+            memoryBytes += com.example.werewolf.memory.GameMemory.estimateBytes(snapshot);
+        }
+        require(memoryBytes <= com.example.werewolf.memory.GameMemory.MAX_ESTIMATED_BYTES, "Memory 内容超过本机保留上限");
+    }
+
     public static ExperimentRecord parse(ObjectMapper mapper, byte[] bytes) {
         require(bytes.length > 0 && bytes.length <= MAX_BYTES, "JSON 文件须非空且不超过 25 MB");
         try {
@@ -58,6 +116,8 @@ public final class ExperimentImport {
                 && r.agentTypes().stream().allMatch(AGENTS::contains), "座位 Agent 配置无效");
         seed(r.startSeed());
         require(r.requestedGames() >= 1 && r.requestedGames() <= 200 && r.games().size() <= r.requestedGames(), "实验局数无效");
+        require(r.deletedGames() >= 0 && r.deletedGames() <= r.requestedGames()
+                && r.deletedGames() + r.games().size() <= r.requestedGames(), "删除局数无效");
         if (r.errorCode() != null) text(r.errorCode(), 100);
         Set<String> ids = new HashSet<>();
         long entries = 0;
@@ -67,8 +127,9 @@ public final class ExperimentImport {
                 instant(g.endedAt());
                 require(!Instant.parse(g.endedAt()).isBefore(Instant.parse(g.startedAt())), "结束时间早于开始时间");
             }
-            require(Set.of("IN_PROGRESS", "COMPLETED", "FAILED").contains(g.status()) && g.result() != null, "对局状态无效");
-            require((g.status().equals("COMPLETED")) == (g.result() != GameResult.ONGOING), "对局结果与完成状态不一致");
+            require(Set.of("IN_PROGRESS", "COMPLETED", "FAILED", "CANCELLED").contains(g.status()) && g.result() != null, "对局状态无效");
+            require(g.status().equals("CANCELLED") ? g.result() == GameResult.CANCELLED && g.endedAt() != null
+                    : g.result() != GameResult.CANCELLED && g.status().equals("COMPLETED") == (g.result() != GameResult.ONGOING), "对局结果与完成状态不一致");
             require(g.days() >= 1 && g.days() <= 1000, "对局轮次无效");
             if (g.elapsedMillis() != null) number(g.elapsedMillis());
             require(g.seats().size() == r.config().playerCount(), "玩家人数与实验配置不一致");
@@ -78,23 +139,22 @@ public final class ExperimentImport {
                 require(seat != null && ("player" + (i + 1)).equals(seat.playerId()) && seat.role() != null && seat.status() != null
                         && r.agentTypes().get(i).equals(seat.agentType()), "玩家身份或座位无效");
                 players.add(seat.playerId());
+                require(seat.model() == null || seat.agentType().equals("LLM"), "非 LLM 座位不能包含模型参数");
+                validateModel(seat.model());
             }
             require(count(g, Role.WEREWOLF) == r.config().werewolves() && count(g, Role.VILLAGER) == r.config().villagers()
                     && count(g, Role.SEER) == r.config().seers() && count(g, Role.WITCH) == r.config().witches(), "身份数量与配置不一致");
-            if (g.model() != null) {
-                text(g.model().model(), 300);
-                require(Double.isFinite(g.model().temperature()) && g.model().temperature() >= 0 && g.model().temperature() <= 2
-                        && g.model().maxTokens() >= 1 && g.model().maxTokens() <= 100_000, "模型比较参数无效");
-                require(g.model().requestTimeoutSeconds() >= 10 && g.model().requestTimeoutSeconds() <= 180, "模型超时参数无效");
-            }
+            validateModel(g.model());
+            validateMemory(g);
             entries += g.actions().size() + (long) g.events().size() + (g.observerNotes() == null ? 0 : g.observerNotes().size());
             require(entries <= 200_000, "行动和事件数量过多");
             int sequence = 0;
             for (var a : g.actions()) {
                 require(a != null && a.sequence() == ++sequence && a.day() >= 1 && a.day() <= g.days() && a.phase() != null
-                        && players.contains(a.playerId()) && Set.of("VALID", "INVALID", "ERROR").contains(a.status()), "行动记录字段无效");
+                        && players.contains(a.playerId()) && Set.of("VALID", "INVALID", "ERROR", "CANCELLED").contains(a.status()), "行动记录字段无效");
                 require(Double.isFinite(a.decisionMillis()) && a.decisionMillis() >= 0 && a.decisionMillis() <= MAX_NUMBER, "行动耗时无效");
                 require(!a.status().equals("VALID") || a.action() != null, "合法行动缺少动作类型");
+                require(!a.status().equals("CANCELLED") || g.result() == GameResult.CANCELLED, "取消行动必须属于终止对局");
                 if (a.targetPlayerId() != null) text(a.targetPlayerId(), 100);
                 metrics(a.metrics());
                 // 老记录没有诊断；新诊断只允许本地识别的枚举、合理数值和顺序，不执行导入内容。
@@ -127,7 +187,9 @@ public final class ExperimentImport {
                 require(entries <= 200_000, "知识与行动记录数量过多");
             }
         }
-        require(!r.status().equals("COMPLETED") || (r.games().size() == r.requestedGames()
+        // 用户删除批次中的部分场次后，仍保留最初请求局数，剩余完成局可正常跨电脑导入。
+        require(!r.status().equals("COMPLETED") || (r.games().size() + r.deletedGames() == r.requestedGames()
+                && !r.games().isEmpty()
                 && r.games().stream().allMatch(g -> g.status().equals("COMPLETED"))), "已完成实验缺少完整对局");
     }
     /** 导入知识只用于回放；验证其属于当时行动者，并且与冻结版本和实际阶段相符。 */

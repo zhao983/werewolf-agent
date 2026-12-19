@@ -16,10 +16,50 @@ import com.example.werewolf.agent.DecisionDiagnostic.Code;
 
 /** 由后端发送 Chat Completions 请求，避免浏览器直连模型服务泄露密钥。 */
 public final class OpenAiCompatibleClient implements LlmClient {
+    static final int MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
     private final ObjectMapper mapper;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
 
     public OpenAiCompatibleClient(ObjectMapper mapper) { this.mapper = mapper; }
+
+    /** 只返回模型编号；不转发供应商的元数据、异常正文或连接凭据。 */
+    public List<String> listModels(ModelConnection connection) {
+        Integer status = null;
+        try {
+            var builder = HttpRequest.newBuilder(URI.create(connection.baseUrl().replaceAll("/+$", "") + "/models"))
+                    .timeout(Duration.ofSeconds(20)).header("Accept", "application/json").GET();
+            if (!connection.apiKey().isBlank()) builder.header("Authorization", "Bearer " + connection.apiKey());
+            var response = http.send(builder.build(), info -> boundedBody());
+            status = response.statusCode();
+            if (status < 200 || status >= 300)
+                throw new ModelRequestException(Code.HTTP_ERROR, status, "模型列表接口返回 HTTP " + status);
+            JsonNode root = mapper.readTree(response.body());
+            if (root == null || !root.path("data").isArray() || root.path("data").size() > 10_000)
+                throw new ModelRequestException(Code.RESPONSE_ERROR, status, "模型列表格式不兼容：需要 data 数组，可继续手动填写 Model");
+            var models = new java.util.TreeSet<String>();
+            for (JsonNode model : root.path("data")) {
+                JsonNode id = model.path("id");
+                if (!id.isTextual() || id.textValue().isBlank() || id.textValue().length() > 300)
+                    throw new ModelRequestException(Code.RESPONSE_ERROR, status, "模型列表包含无效编号，可继续手动填写 Model");
+                models.add(id.textValue());
+            }
+            return List.copyOf(models);
+        } catch (java.net.http.HttpTimeoutException e) {
+            throw new ModelRequestException(Code.TIMEOUT, null, "获取模型列表超时，请检查服务地址与网络");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ModelRequestException(Code.INTERRUPTED, null, "获取模型列表被中断");
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            throw new ModelRequestException(Code.RESPONSE_ERROR, status, "模型列表接口响应不是有效 JSON，可继续手动填写 Model");
+        } catch (java.io.IOException e) {
+            for (Throwable cause = e; cause != null; cause = cause.getCause()) if (cause instanceof ResponseTooLarge)
+                throw new ModelRequestException(Code.RESPONSE_ERROR, status, "模型列表超过 2 MB，已停止接收，可手动填写 Model");
+            throw new ModelRequestException(Code.NETWORK_ERROR, null, "获取模型列表失败，请检查服务地址与网络");
+        } catch (ModelRequestException e) { throw e; }
+        catch (RuntimeException e) {
+            throw new ModelRequestException(Code.CLIENT_ERROR, null, "无法获取模型列表，请检查连接设置");
+        }
+    }
 
     @Override
     public String chat(LlmConfig config, String prompt) {
@@ -47,7 +87,12 @@ public final class OpenAiCompatibleClient implements LlmClient {
                     "model", config.model(), "temperature", config.temperature(),
                     config.tokenLimitParameter().field(), config.maxTokens(), "messages", List.of(Map.of("role", "user", "content", prompt))));
             // 显式选择才发送非标准参数；不根据模型名称猜测第三方接口支持情况。
-            if (config.enableThinking() != null) payload.put("enable_thinking", config.enableThinking());
+            if (config.enableThinking() != null) {
+                if (config.thinkingStyle() == ThinkingStyle.THINKING_OBJECT)
+                    payload.put("thinking", Map.of("type", config.enableThinking() ? "enabled" : "disabled"));
+                else payload.put("enable_thinking", config.enableThinking());
+            }
+            if (config.reasoningEffort() != null) payload.put("reasoning_effort", config.reasoningEffort().name().toLowerCase(java.util.Locale.ROOT));
             if (tools != null) {
                 payload.put("tools", tools);
                 // Qwen 等服务不保证支持 required。关闭思考且只有一个工具时，可指定该工具；多工具用 auto。
@@ -63,7 +108,7 @@ public final class OpenAiCompatibleClient implements LlmClient {
             if (config.apiKey() != null && !config.apiKey().isBlank())
                 builder.header("Authorization", "Bearer " + config.apiKey());
             HttpResponse<String> response = http.send(builder.POST(HttpRequest.BodyPublishers.ofString(body)).build(),
-                    HttpResponse.BodyHandlers.ofString());
+                    info -> boundedBody());
             receivedStatus = response.statusCode();
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
                 String hint = tools != null && (response.statusCode() == 400 || response.statusCode() == 422)
@@ -113,12 +158,45 @@ public final class OpenAiCompatibleClient implements LlmClient {
         } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
             throw new ModelRequestException(Code.RESPONSE_ERROR, receivedStatus, "模型接口响应不是有效 JSON");
         } catch (java.io.IOException e) {
+            for (Throwable cause = e; cause != null; cause = cause.getCause())
+                if (cause instanceof ResponseTooLarge)
+                    throw new ModelRequestException(Code.RESPONSE_ERROR, receivedStatus, "模型响应超过 2 MB，已停止接收；请缩短输出后再试");
             throw new ModelRequestException(Code.NETWORK_ERROR, null, "模型连接失败，请检查服务地址与网络");
         } catch (Exception e) {
             if (e instanceof IllegalStateException state) throw state;
             throw new ModelRequestException(Code.CLIENT_ERROR, null, "模型请求未能完成，请检查连接设置");
         }
     }
+
+    /** 在接收过程中限制字节数，不能等无限响应全部进入内存后才判断大小。 */
+    private HttpResponse.BodySubscriber<String> boundedBody() {
+        var body = HttpResponse.BodySubscribers.ofString(java.nio.charset.StandardCharsets.UTF_8);
+        return new HttpResponse.BodySubscriber<>() {
+            private java.util.concurrent.Flow.Subscription subscription;
+            private long bytes;
+            private boolean finished;
+            public java.util.concurrent.CompletionStage<String> getBody() { return body.getBody(); }
+            public void onSubscribe(java.util.concurrent.Flow.Subscription value) {
+                subscription = value; body.onSubscribe(value);
+            }
+            public void onNext(List<java.nio.ByteBuffer> chunks) {
+                if (finished) return;
+                bytes += chunks.stream().mapToLong(java.nio.ByteBuffer::remaining).sum();
+                if (bytes > MAX_RESPONSE_BYTES) {
+                    finished = true;
+                    subscription.cancel();
+                    body.onError(new ResponseTooLarge());
+                } else body.onNext(chunks);
+            }
+            public void onError(Throwable error) {
+                if (!finished) { finished = true; body.onError(error); }
+            }
+            public void onComplete() {
+                if (!finished) { finished = true; body.onComplete(); }
+            }
+        };
+    }
+    private static final class ResponseTooLarge extends java.io.IOException { }
 
     private String text(JsonNode node) { return node.isTextual() ? node.asText() : null; }
 

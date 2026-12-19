@@ -32,6 +32,8 @@ public class ExperimentService {
     private final Path directory;
     private final ObjectMapper mapper;
     private final Map<String, OwnedRun> records = new LinkedHashMap<>();
+    // 防止同一运行周期中迟到的推进/结束请求重新创建已经删除的单局存档。
+    private final Set<String> deletedSingles = new HashSet<>();
     private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
         Thread thread = new Thread(r, "experiment-runner");
         thread.setDaemon(true);
@@ -143,10 +145,17 @@ public class ExperimentService {
     }
     public synchronized void recordGame(String owner, GameConfig config, List<String> types, GameSnapshot game,
                                          ExperimentMetadata initialMetadata) {
+        if (deletedSingles.contains(game.gameId())) return;
         OwnedRun run = records.get(game.gameId());
         if (run != null && !run.owner.equals(owner)) throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+        if (run != null && !run.record.games().isEmpty()) {
+            var saved = run.record.games().getFirst();
+            // 会话快照在持久化锁之外生成；迟到请求不能覆盖较新的事件、行动或结束结果。
+            if (game.events().size() < saved.events().size() || game.actions().size() < saved.actions().size()
+                    || saved.result() != GameResult.ONGOING && game.result() == GameResult.ONGOING) return;
+        }
         String now = Instant.now().toString();
-        String status = game.status().equals("COMPLETED") ? "COMPLETED" : "RUNNING";
+        String status = game.status().equals("CANCELLED") ? "CANCELLED" : game.status().equals("COMPLETED") ? "COMPLETED" : "RUNNING";
         var metadata = run == null ? (initialMetadata == null ? ExperimentMetadata.normalize(null, null, null,
                 "单局记录 · " + game.seed()) : ExperimentMetadata.normalize(initialMetadata.name(), initialMetadata.group(),
                 initialMetadata.notes(), "单局记录 · " + game.seed()))
@@ -174,7 +183,7 @@ public class ExperimentService {
                 UUID.randomUUID().toString(), original.name(), "IMPORTED",
                 original.status().equals("RUNNING") ? "INTERRUPTED" : original.status(),
                 original.createdAt(), now, original.config(), original.agentTypes(), original.startSeed(),
-                original.requestedGames(), original.games(), original.errorCode(), original.group(), original.notes());
+                original.requestedGames(), original.games(), original.errorCode(), original.group(), original.notes(), original.deletedGames());
         OwnedRun run = new OwnedRun(owner, record);
         save(run);
         records.put(record.id(), run);
@@ -196,6 +205,35 @@ public class ExperimentService {
     public synchronized GameSnapshot replay(String owner, String id, String gameId) {
         return owned(owner, id).record.games().stream().filter(g -> g.gameId().equals(gameId)).findFirst()
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "存档中没有这场对局"));
+    }
+
+    public synchronized boolean isDeleted(String id) { return deletedSingles.contains(id); }
+
+    /** 仅删除选中的对局；先成功更新磁盘再更新内存，其他场次和导入副本不受影响。 */
+    public synchronized String deleteGame(String owner, String id, String gameId) {
+        OwnedRun run = owned(owner, id);
+        if (run.record.status().equals("RUNNING"))
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "请先结束对局或停止批量实验，再删除历史记录");
+        replay(owner, id, gameId);
+        List<GameSnapshot> remaining = run.record.games().stream().filter(g -> !g.gameId().equals(gameId)).toList();
+        if (remaining.isEmpty()) {
+            Path target = directory.resolve(UUID.fromString(run.record.id()) + ".json").normalize();
+            if (!target.getParent().equals(directory.toAbsolutePath().normalize()))
+                throw new IllegalArgumentException("存档路径无效");
+            try { Files.deleteIfExists(target); }
+            catch (IOException e) { throw new UncheckedIOException("无法删除实验记录", e); }
+            records.remove(id);
+        } else {
+            var r = run.record;
+            // 只保留删除场次数，不保留被删除的身份、行动或回放内容。
+            var replacement = new ExperimentRecord(r.schemaVersion(), r.engineVersion(), r.id(), r.name(), r.source(), r.status(),
+                    r.createdAt(), Instant.now().toString(), r.config(), r.agentTypes(), r.startSeed(), r.requestedGames(),
+                    remaining, r.errorCode(), r.group(), r.notes(), r.deletedGames() + 1);
+            save(new OwnedRun(owner, replacement));
+            run.record = replacement;
+        }
+        if (run.record.source().equals("SINGLE")) { deletedSingles.add(gameId); return gameId; }
+        return null;
     }
 
     /** 旧版观战数据由原浏览器读取后回填；仅填补缺失字段，不覆盖新存档或导入副本。 */
@@ -230,7 +268,7 @@ public class ExperimentService {
     }
     private ExperimentRecord copy(ExperimentRecord r, String status, List<GameSnapshot> games, String error) {
         return new ExperimentRecord(r.schemaVersion(), r.engineVersion(), r.id(), r.name(), r.source(), status,
-                r.createdAt(), Instant.now().toString(), r.config(), r.agentTypes(), r.startSeed(), r.requestedGames(), games, error, r.group(), r.notes());
+                r.createdAt(), Instant.now().toString(), r.config(), r.agentTypes(), r.startSeed(), r.requestedGames(), games, error, r.group(), r.notes(), r.deletedGames());
     }
 
     /** 整理历史记录也可编辑；版本校验避免覆盖另一页面或正在推进的新记录。 */
@@ -242,7 +280,7 @@ public class ExperimentService {
         var value = ExperimentMetadata.normalize(metadata.name(), metadata.group(), metadata.notes(), run.record.name());
         var r = run.record;
         var next = new ExperimentRecord(r.schemaVersion(), r.engineVersion(), r.id(), value.name(), r.source(), r.status(),
-                r.createdAt(), Instant.now().toString(), r.config(), r.agentTypes(), r.startSeed(), r.requestedGames(), r.games(), r.errorCode(), value.group(), value.notes());
+                r.createdAt(), Instant.now().toString(), r.config(), r.agentTypes(), r.startSeed(), r.requestedGames(), r.games(), r.errorCode(), value.group(), value.notes(), r.deletedGames());
         save(new OwnedRun(owner, next)); run.record = next;
         return next.view();
     }

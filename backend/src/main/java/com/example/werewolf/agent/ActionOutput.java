@@ -22,6 +22,6 @@ public final class ActionOutput {
             int end = Character.isHighSurrogate(reason.charAt(79)) ? 79 : 80;
             reason = reason.substring(0, end); repairs.add(LocalRepair.REASONING_TRIMMED);
         }
-        return new Repaired(new AgentResponse(reason, response.speech(), response.action(), response.targetPlayerId()), List.copyOf(repairs));
+        return new Repaired(new AgentResponse(reason, response.speech(), response.action(), response.targetPlayerId(), response.memoryUpdate()), List.copyOf(repairs));
     }
 }

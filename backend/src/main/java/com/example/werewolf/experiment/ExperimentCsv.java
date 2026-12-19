@@ -15,7 +15,7 @@ public final class ExperimentCsv {
                 "status", "result", "days", "elapsed_ms", "action_attempts", "valid_actions", "invalid_actions",
                 "failed_actions", "invalid_replies", "api_calls", "api_failures", "usage_reported_calls",
                 "prompt_tokens_reported", "completion_tokens_reported", "total_tokens_reported", "decision_ms", "request_ms",
-                "experiment_group", "experiment_notes", "knowledge_mode", "knowledge_revision", "decision_mode", "request_timeout_seconds", "token_limit_parameter", "enable_thinking", "tool_choice_mode");
+                "experiment_group", "experiment_notes", "knowledge_mode", "knowledge_revision", "decision_mode", "request_timeout_seconds", "token_limit_parameter", "enable_thinking", "tool_choice_mode", "seat_models", "memory_mode", "memory_snapshots", "memory_discarded_snapshots");
         for (GameSnapshot game : record.games()) {
             Summary s = Summary.of(java.util.List.of(game));
             var c = record.config();
@@ -24,7 +24,7 @@ public final class ExperimentCsv {
             row(out, record.id(), record.name(), record.engineVersion(), record.source(), record.status(), record.requestedGames(),
                     record.startSeed(), game.gameId(), game.seed(), c.playerCount(),
                     c.werewolves(), c.villagers(), c.seers(), c.witches(), seats,
-                    game.model() == null ? null : game.model().model(),
+                    ExperimentAnalysis.model(game),
                     game.model() == null ? null : game.model().temperature(),
                     game.model() == null ? null : game.model().maxTokens(), game.status(), game.result(), game.days(),
                     game.elapsedMillis(), s.actionAttempts(), s.validActions(), s.invalidActions(), s.failedActions(),
@@ -35,7 +35,10 @@ public final class ExperimentCsv {
                     record.group(), record.notes(), ExperimentAnalysis.knowledgeMode(game), ExperimentAnalysis.knowledgeRevision(game),
                     game.model() == null ? null : game.model().decisionMode(), game.model() == null ? null : game.model().requestTimeoutSeconds(),
                     game.model() == null ? null : game.model().tokenLimitParameter(),
-                    game.model() == null ? null : game.model().enableThinking(), game.model() == null ? null : game.model().toolChoiceMode());
+                    game.model() == null ? null : game.model().enableThinking(), game.model() == null ? null : game.model().toolChoiceMode(),
+                    json(game.seats().stream().filter(s2 -> game.modelFor(s2) != null)
+                            .collect(Collectors.toMap(Seat::playerId, game::modelFor))), ExperimentAnalysis.memoryMode(game),
+                    game.memory() == null ? null : game.memory().snapshots().size(), game.memory() == null ? null : game.memory().discardedSnapshots());
         }
         return out.toString();
     }
@@ -43,14 +46,19 @@ public final class ExperimentCsv {
         StringBuilder out = new StringBuilder("\uFEFF");
         row(out, "experiment_id", "game_id", "seed", "sequence", "day", "phase", "player_id", "role",
                 "agent_type", "action", "target_player_id", "status", "decision_ms", "api_calls", "api_failures",
-                "invalid_replies", "usage_reported_calls", "total_tokens_reported", "request_ms", "diagnostics");
+                "invalid_replies", "usage_reported_calls", "total_tokens_reported", "request_ms", "diagnostics", "model", "model_parameters",
+                "memory_mode", "memory_update_status", "memory_summary", "memory_beliefs");
         for (GameSnapshot game : record.games()) for (var action : game.actions()) {
             Seat seat = game.seats().stream().filter(p -> p.playerId().equals(action.playerId())).findFirst().orElseThrow();
             var m = action.metrics();
+            var memory = game.memory() == null ? null : game.memory().snapshots().stream()
+                    .filter(s -> s.actionSequence() == action.sequence() && s.stage().equals("COMMITTED")).findFirst().orElse(null);
             row(out, record.id(), game.gameId(), game.seed(), action.sequence(), action.day(), action.phase(),
                     action.playerId(), seat.role(), seat.agentType(), action.action(), action.targetPlayerId(),
                     action.status(), action.decisionMillis(), m.apiCalls(), m.apiFailures(), m.invalidReplies(),
-                    m.usageReportedCalls(), m.usageReportedCalls() == 0 ? null : m.totalTokens(), m.requestMillis(), json(action.diagnostics()));
+                    m.usageReportedCalls(), m.usageReportedCalls() == 0 ? null : m.totalTokens(), m.requestMillis(), json(action.diagnostics()),
+                    game.modelFor(seat) == null ? null : game.modelFor(seat).model(), json(game.modelFor(seat)), ExperimentAnalysis.memoryMode(game),
+                    memory == null ? null : memory.updateStatus(), memory == null ? null : memory.summary(), memory == null ? null : json(memory.beliefs()));
         }
         return out.toString();
     }

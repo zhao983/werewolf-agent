@@ -15,6 +15,34 @@ import static org.junit.jupiter.api.Assertions.*;
 /** 本地服务模拟 Qwen 工具选择和思考用量口径，验证实际 HTTP 请求而非真实收费接口。 */
 class ProviderCompatibilityTest {
     ObjectMapper mapper = new ObjectMapper();
+    @Test void oversizedResponseStopsReceivingWithoutRetryOrExposingContent() throws Exception {
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        server.createContext("/v1/chat/completions", exchange -> {
+            calls.incrementAndGet();
+            exchange.getRequestBody().readAllBytes();
+            byte[] bytes = ("PRIVATE_PROVIDER_TEXT" + "x".repeat(OpenAiCompatibleClient.MAX_RESPONSE_BYTES)).getBytes(StandardCharsets.UTF_8);
+            try {
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+            } catch (java.io.IOException ignored) {
+                // 客户端主动取消接收后，测试服务端可能收到连接关闭。
+            } finally { exchange.close(); }
+        }); server.start();
+        try {
+            var config = new LlmConfig("http://127.0.0.1:" + server.getAddress().getPort() + "/v1", "mock-key", "mock", .7, 1000);
+            var agent = new LlmAgent(new OpenAiCompatibleClient(mapper), config, mapper);
+            var context = new AgentContext("player1", Role.VILLAGER, GamePhase.DAY_VOTE, 2,
+                    List.of("player1", "player2"), List.of(), List.of(), List.of(ActionType.VOTE), Map.of(ActionType.VOTE, List.of("player2")), null);
+            var error = assertThrows(ModelRequestException.class, () -> agent.act(context));
+            assertEquals(DecisionDiagnostic.Code.RESPONSE_ERROR, error.code());
+            assertTrue(error.getMessage().contains("2 MB"));
+            assertFalse(error.getMessage().contains("PRIVATE_PROVIDER_TEXT"));
+            assertEquals(1, calls.get());
+            assertEquals(1, agent.lastMetrics().apiCalls());
+            assertEquals(1, agent.lastDiagnostics().size());
+        } finally { server.stop(0); }
+    }
     @Test void supportsExplicitThinkingControlAndNamedSingleToolWithoutRequired() throws Exception {
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         AtomicReference<JsonNode> payload = new AtomicReference<>();
@@ -30,7 +58,8 @@ class ProviderCompatibilityTest {
         try {
             for (var limit : TokenLimitParameter.values()) {
                 var config = new LlmConfig("http://127.0.0.1:" + server.getAddress().getPort() + "/v1", "mock-key", "qwen-mock", .7, 1000,
-                        DecisionMode.TOOLS, 120, limit, false, ToolChoiceMode.AUTO);
+                        DecisionMode.TOOLS, 120, limit, false, ToolChoiceMode.AUTO, ThinkingStyle.ENABLE_THINKING, null,
+                        limit == TokenLimitParameter.MAX_TOKENS ? TokenBudgetScope.ANSWER_ONLY : TokenBudgetScope.TOTAL_OUTPUT);
                 var agent = new LlmAgent(new OpenAiCompatibleClient(mapper), config, mapper);
                 var context = new AgentContext("player1", Role.VILLAGER, GamePhase.DAY_VOTE, 2,
                         List.of("player1", "player2"), List.of(), List.of(), List.of(ActionType.VOTE), Map.of(ActionType.VOTE, List.of("player2")), null);

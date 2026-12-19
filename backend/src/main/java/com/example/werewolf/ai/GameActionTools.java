@@ -32,6 +32,7 @@ public final class GameActionTools {
     private static Map<String, Object> definition(AgentContext context, ActionType action, boolean strict) {
         Map<String, Object> properties = new LinkedHashMap<>();
         properties.put("reasoning", Map.of("type", "string", "description", "不超过80字的简短决策说明，可为空；不是公开发言"));
+        if (context.memory() != null) properties.put("memoryUpdate", MemoryOutput.schema());
         if (action == ActionType.SPEAK)
             properties.put("speech", Map.of("type", "string", "description", "不超过500字的公开发言，必须非空"));
         else if (action != ActionType.PASS)
@@ -49,7 +50,7 @@ public final class GameActionTools {
         Map<String, Object> function = new LinkedHashMap<>();
         function.put("name", name(action)); function.put("description", description);
         function.put("parameters", Map.of("type", "object", "properties", properties,
-                "required", properties.keySet().stream().filter(field -> strict || !field.equals("reasoning")).toList(), "additionalProperties", false));
+                "required", properties.keySet().stream().filter(field -> strict || !Set.of("reasoning", "memoryUpdate").contains(field)).toList(), "additionalProperties", false));
         // 普通工具模式省略 strict，兼容只支持基础 function calling 的服务。
         if (strict) function.put("strict", true);
         return Map.of("type", "function", "function", function);
@@ -77,12 +78,14 @@ public final class GameActionTools {
                     .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
             arguments = reader.readTree(call.arguments());
         } catch (IOException e) { throw new Problem(OutputIssue.JSON_SYNTAX, "工具参数不是合法 JSON；禁止重复字段、代码围栏和尾随对象"); }
-        Set<String> fields = action == ActionType.SPEAK ? Set.of("reasoning", "speech")
-                : action == ActionType.PASS ? Set.of("reasoning") : Set.of("reasoning", "targetPlayerId");
+        Set<String> fields = new HashSet<>(action == ActionType.SPEAK ? Set.of("reasoning", "speech")
+                : action == ActionType.PASS ? Set.of("reasoning") : Set.of("reasoning", "targetPlayerId"));
+        if (context.memory() != null) fields.add("memoryUpdate");
         if (arguments == null || !arguments.isObject()) throw new Problem(OutputIssue.JSON_OBJECT, "工具参数必须为单个 JSON 对象");
         for (var names = arguments.fieldNames(); names.hasNext(); )
             if (!fields.contains(names.next())) throw new Problem(OutputIssue.UNEXPECTED_FIELD, "工具参数包含未定义字段；只使用本次定义的字段");
         for (String field : fields) {
+            if (field.equals("memoryUpdate")) continue;
             if (!arguments.has(field) && (!field.equals("reasoning") || requireReasoning))
                 throw new Problem(OutputIssue.MISSING_FIELD, "工具参数缺少必填字段 " + field);
             if (arguments.has(field) && !arguments.path(field).isTextual())
@@ -93,7 +96,8 @@ public final class GameActionTools {
         if (speech != null && speech.length() > 500)
             throw new Problem(OutputIssue.SPEECH_TOO_LONG, "公开发言超过500字符；请缩短 speech，保留明确立场");
         AgentResponse response = new AgentResponse(reason, speech, action,
-                action == ActionType.SPEAK || action == ActionType.PASS ? null : arguments.get("targetPlayerId").asText());
+                action == ActionType.SPEAK || action == ActionType.PASS ? null : arguments.get("targetPlayerId").asText(),
+                context.memory() == null ? null : MemoryOutput.parse(arguments.path("memoryUpdate")));
         ActionValidator.validate(context, response);
         return response;
     }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, onBeforeUnmount, ref } from "vue";
 import { useRouter } from "vue-router";
 import { useLabStore } from "../store";
 import type { AgentType } from "../types";
@@ -7,6 +7,16 @@ import ExperimentLabelFields from "../components/ExperimentLabelFields.vue";
 
 const store = useLabStore();
 const router = useRouter();
+let active = true;
+let creationPending = false;
+onBeforeUnmount(() => {
+  active = false;
+  if (creationPending) {
+    // 用户离开创建页就废弃该页的导航与视图更新，后端已创建的存档仍保留。
+    store.viewRequest++;
+    store.busy = false;
+  }
+});
 const seedText = ref<string | number>("");
 const hasLlm = computed(() => store.agents.includes("LLM"));
 const roleSum = computed(
@@ -49,6 +59,8 @@ function preset(type: AgentType) {
   )
     return;
   store.agents = Array<AgentType>(store.config.playerCount).fill(type);
+  if (type !== "LLM")
+    store.playerModels = Array(store.config.playerCount).fill(null);
 }
 function updateCount(event: Event) {
   store.setPlayerCount(Number((event.target as HTMLInputElement).value));
@@ -66,12 +78,22 @@ async function start() {
     store.error = "随机种子必须是整数。";
     return;
   }
-  if (hasLlm.value && (!store.llm.baseUrl || !store.llm.model)) {
-    router.push("/settings");
+  const missing = store.agents.findIndex((type, index) => {
+    const model = store.playerModels[index] ?? store.llm;
+    return type === "LLM" && (!model.baseUrl.trim() || !model.model.trim());
+  });
+  if (missing >= 0) {
+    store.error = `请先配置 Player ${missing + 1} 使用的模型。`;
+    router.push(`/settings?player=player${missing + 1}`);
     return;
   }
-  const id = await store.createGame(seed);
-  if (id) router.push(`/game/${id}`);
+  creationPending = true;
+  try {
+    const id = await store.createGame(seed);
+    if (active && id) router.push(`/game/${id}`);
+  } finally {
+    creationPending = false;
+  }
 }
 </script>
 
@@ -92,7 +114,7 @@ async function start() {
           <button
             class="primary-button"
             @click="start"
-            :disabled="store.busy || !configValid"
+            :disabled="store.busy || store.creatingGame || !configValid"
           >
             {{ store.busy ? "正在创建…" : "开始一场对局" }} <span>↗</span>
           </button>
@@ -170,9 +192,10 @@ async function start() {
           <span>参赛 Agent</span
           ><button @click="preset('RANDOM')">全部 Random</button
           ><button @click="preset('RULE')">全部 Rule</button>
+          <button @click="preset('LLM')">全部 LLM Agent</button>
         </div>
         <div class="seat-grid">
-          <label
+          <div
             v-for="(agent, index) in store.agents"
             :key="index"
             class="seat-row"
@@ -181,12 +204,31 @@ async function start() {
               String(index + 1).padStart(2, "0")
             }}</span
             ><span class="seat-title">Player {{ index + 1 }}</span>
-            <select v-model="store.agents[index]">
+            <select
+              :value="agent"
+              :aria-label="`Player ${index + 1} Agent 类型`"
+              @change="
+                store.setAgent(
+                  index,
+                  ($event.target as HTMLSelectElement).value as AgentType,
+                )
+              "
+            >
               <option value="RANDOM">Random Agent</option>
               <option value="RULE">Rule Agent</option>
               <option value="LLM">LLM Agent</option>
             </select>
-          </label>
+            <RouterLink
+              v-if="agent === 'LLM'"
+              :to="`/settings?player=player${index + 1}`"
+              class="seat-model-link"
+            >
+              {{ store.playerModels[index] ? "独立模型" : "通用模型" }}：{{
+                (store.playerModels[index] ?? store.llm).model || "待配置"
+              }}
+              →
+            </RouterLink>
+          </div>
         </div>
         <div class="setup-footer">
           <label
@@ -209,6 +251,21 @@ async function start() {
             v-model:notes="store.experimentNotes"
           />
         </details>
+        <div v-if="hasLlm" class="knowledge-setup">
+          <label
+            >局内 Memory
+            <select v-model="store.memoryMode" aria-label="局内 Memory 模式">
+              <option value="NONE">关闭（基础上下文基线）</option>
+              <option value="STRUCTURED">
+                结构化记忆（事实 + 判断 + 证据）
+              </option>
+            </select>
+          </label>
+          <p class="muted">
+            开启后每名 LLM
+            玩家维护独立局内记忆，不额外调用模型。新对局固定此模式，观战和回放可查看变化。
+          </p>
+        </div>
         <div v-if="hasLlm" class="knowledge-setup">
           <label
             >AI 策略知识
@@ -287,9 +344,11 @@ async function start() {
               >{{
                 game.result === "ONGOING"
                   ? "对局进行中"
-                  : game.result === "WEREWOLF_WIN"
-                    ? "狼人阵营获胜"
-                    : "好人阵营获胜"
+                  : game.result === "CANCELLED"
+                    ? "对局已终止"
+                    : game.result === "WEREWOLF_WIN"
+                      ? "狼人阵营获胜"
+                      : "好人阵营获胜"
               }}<small
                 >{{ game.playerCount }} 人 · 第 {{ game.days }} 天</small
               ></span
@@ -302,6 +361,22 @@ async function start() {
 </template>
 
 <style scoped>
+.preset-row {
+  flex-wrap: wrap;
+}
+.preset-row button {
+  white-space: nowrap;
+}
+.seat-row {
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.seat-model-link {
+  flex-basis: 100%;
+  color: #c5aa76;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
 .experiment-label-setup summary {
   cursor: pointer;
   color: #c5aa76;
